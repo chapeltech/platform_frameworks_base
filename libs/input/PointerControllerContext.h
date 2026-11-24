@@ -75,7 +75,7 @@ public:
     virtual void loadPointerIcon(SpriteIcon* icon, ui::LogicalDisplayId displayId) = 0;
     // Optional display policy for an unspecified mouse icon. Explicit icons
     // and the stylus path never use it.
-    virtual SpriteIcon loadDefaultMouseIcon(ui::LogicalDisplayId) { return {}; }
+    virtual SpriteIcon loadDefaultMouseIcon(ui::LogicalDisplayId) { return SpriteIcon{}; }
     virtual void loadPointerResources(PointerResources* outResources,
                                       ui::LogicalDisplayId displayId) = 0;
     virtual void loadAdditionalMouseResources(
