@@ -8432,6 +8432,13 @@ public class WindowManagerService extends IWindowManager.Stub
     }
 
     @Override
+    public boolean setExternalDesktopDefaultMouseIcon(int displayId, int userId, long generation,
+            IBinder owner, android.view.PointerIcon icon) {
+        return ExternalDesktopUiBridge.setDefaultMouseIcon(this, displayId, userId, generation,
+                owner, icon);
+    }
+
+    @Override
     public boolean setExternalDesktopShortcutLease(int displayId, int userId, long generation,
             long expiresElapsedRealtime, IShortcutService receiver) {
         return com.android.server.input.externaldesktop.ExternalDesktopInputBridge.setLease(mContext, displayId, userId,

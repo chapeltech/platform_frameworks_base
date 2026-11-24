@@ -3,6 +3,7 @@ import com.android.externaldesktop.api.DesktopFrame;
 import com.android.externaldesktop.api.DesktopLaunchPage;
 import com.android.externaldesktop.api.DesktopShortcutProfile;
 import com.android.externaldesktop.api.DesktopKeyGrab;
+import android.view.PointerIcon;
 
 /** Binder identity and a fresh OS session/environment are checked on every call. */
 interface IDesktopSession {
@@ -34,4 +35,7 @@ interface IDesktopSession {
     oneway void showClientPrompt(long generation, long requestId, long displayToken) = 15;
     // Physical passive keyboard grabs. Empty list releases the complete set.
     oneway void replaceKeyGrabs(long generation, in List<DesktopKeyGrab> grabs) = 17;
+    /** Fallback for an unspecified mouse cursor; explicit app cursors win. */
+    oneway void setDefaultMouseIcon(long generation, long displayToken,
+                                   in @nullable PointerIcon icon) = 18;
 }

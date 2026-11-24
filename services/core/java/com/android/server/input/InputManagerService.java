@@ -1852,6 +1852,14 @@ public class InputManagerService extends IInputManager.Stub
         return mNative.setPointerIcon(icon, displayId, deviceId, pointerId, inputToken);
     }
 
+    /** WMS-only. Pass a null observer to retire the exact display's policy. */
+    public void setExternalDefaultMouseIcon(int displayId, @Nullable IBinder observer,
+            @Nullable PointerIcon icon) {
+        if (displayId > Display.DEFAULT_DISPLAY) {
+            mNative.setExternalDefaultMouseIcon(displayId, observer, icon);
+        }
+    }
+
     /**
      * Add a runtime association between the input port and the display port. This overrides any
      * static associations.

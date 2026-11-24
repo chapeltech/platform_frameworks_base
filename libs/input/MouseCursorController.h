@@ -55,6 +55,7 @@ public:
 
     void updatePointerIcon(PointerIconStyle iconId);
     void setCustomPointerIcon(const SpriteIcon& icon);
+    void refreshDefaultMouseIcon(ui::LogicalDisplayId displayId);
     void reloadPointerResources(bool getAdditionalMouseResources);
 
     void getAdditionalMouseResources();
@@ -85,6 +86,7 @@ private:
         float pointerAlpha;
         sp<Sprite> pointerSprite;
         SpriteIcon pointerIcon;
+        SpriteIcon defaultMouseIcon;
         bool updatePointerIcon;
 
         bool resourcesLoaded;

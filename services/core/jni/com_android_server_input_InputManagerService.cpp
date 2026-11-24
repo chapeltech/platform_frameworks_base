@@ -421,6 +421,8 @@ public:
     void setNonInteractiveDisplays(const std::set<ui::LogicalDisplayId>& displayIds);
     void reloadCalibration();
     void reloadPointerIcons();
+    void setExternalDefaultMouseIcon(ui::LogicalDisplayId displayId, sp<IBinder> observer,
+                                    SpriteIcon icon);
     void requestPointerCapture(const sp<IBinder>& windowToken, PointerCaptureMode mode);
     bool setPointerIcon(std::variant<std::unique_ptr<SpriteIcon>, PointerIconStyle> icon,
                         ui::LogicalDisplayId displayId, DeviceId deviceId, int32_t pointerId,
@@ -514,6 +516,7 @@ public:
     /* --- PointerControllerPolicyInterface implementation --- */
 
     virtual void loadPointerIcon(SpriteIcon* icon, ui::LogicalDisplayId displayId);
+    SpriteIcon loadDefaultMouseIcon(ui::LogicalDisplayId displayId) override;
     virtual void loadPointerResources(PointerResources* outResources,
                                       ui::LogicalDisplayId displayId);
     virtual void loadAdditionalMouseResources(
@@ -547,6 +550,16 @@ private:
     std::shared_ptr<ExternalDesktopStageJavaIdentityRegistry> mExternalDesktopIdentities;
 #endif
     sp<Looper> mLooper;
+
+    struct DefaultMouseIcon {
+        sp<IBinder> observer;
+        SpriteIcon icon;
+    };
+    // Pointer controllers read their display policy while holding a local
+    // lock. Publish under a separate lock and release before refreshing them.
+    std::mutex mDefaultMouseIconsLock;
+    std::map<ui::LogicalDisplayId, DefaultMouseIcon>
+            mDefaultMouseIcons GUARDED_BY(mDefaultMouseIconsLock);
 
     std::mutex mLock;
     struct Locked {
@@ -1922,10 +1935,42 @@ void NativeInputManager::reloadPointerIcons() {
     forEachPointerControllerLocked([](PointerController& pc) { pc.reloadPointerResources(); });
 }
 
+void NativeInputManager::setExternalDefaultMouseIcon(ui::LogicalDisplayId displayId,
+                                                        sp<IBinder> observer, SpriteIcon icon) {
+    if (displayId.val() <= 0) return;
+    std::scoped_lock lock(mLock);
+    {
+        std::scoped_lock iconsLock(mDefaultMouseIconsLock);
+        if (observer) {
+            mDefaultMouseIcons.insert_or_assign(displayId,
+                    DefaultMouseIcon{std::move(observer), std::move(icon)});
+        } else {
+            mDefaultMouseIcons.erase(displayId);
+        }
+    }
+    forEachPointerControllerLocked(
+            [displayId](PointerController& pc) { pc.refreshDefaultMouseIcon(displayId); });
+}
+
+SpriteIcon NativeInputManager::loadDefaultMouseIcon(ui::LogicalDisplayId displayId) {
+    std::scoped_lock lock(mDefaultMouseIconsLock);
+    const auto found = mDefaultMouseIcons.find(displayId);
+    return found == mDefaultMouseIcons.end() ? SpriteIcon{} : found->second.icon;
+}
+
 bool NativeInputManager::setPointerIcon(
         std::variant<std::unique_ptr<SpriteIcon>, PointerIconStyle> icon,
         ui::LogicalDisplayId displayId, DeviceId deviceId, int32_t pointerId,
         const sp<IBinder>& inputToken) {
+    {
+        std::scoped_lock lock(mDefaultMouseIconsLock);
+        const auto found = mDefaultMouseIcons.find(displayId);
+        if (found != mDefaultMouseIcons.end() && found->second.observer == inputToken) {
+            // The exact system-authorized passive observer receives copies of
+            // mouse events. It is not the app deciding a cursor for that point.
+            return false;
+        }
+    }
     if (!mInputManager->getDispatcher().isPointerInWindow(inputToken, displayId, deviceId,
                                                           pointerId)) {
         LOG(WARNING) << "Attempted to change the pointer icon for deviceId " << deviceId
@@ -4307,6 +4352,21 @@ static void nativeReloadPointerIcons(JNIEnv* env, jobject nativeImplObj) {
     im->reloadPointerIcons();
 }
 
+static void nativeSetExternalDefaultMouseIcon(JNIEnv* env, jobject nativeImplObj,
+                                              jint displayId, jobject observerObj, jobject iconObj) {
+    SpriteIcon icon;
+    if (iconObj) {
+        PointerIcon pointer = android_view_PointerIcon_toNative(env, iconObj);
+        if (pointer.style == PointerIconStyle::TYPE_CUSTOM) {
+            icon = SpriteIcon(pointer.bitmap.copy(SpriteController::getBitmapFormat()),
+                              pointer.style, pointer.hotSpotX, pointer.hotSpotY, false);
+        }
+    }
+    getNativeInputManager(env, nativeImplObj)->setExternalDefaultMouseIcon(
+            ui::LogicalDisplayId{displayId},
+            observerObj ? ibinderForJavaObject(env, observerObj) : nullptr, std::move(icon));
+}
+
 static bool nativeSetPointerIcon(JNIEnv* env, jobject nativeImplObj, jobject iconObj,
                                  jint displayId, jint deviceId, jint pointerId,
                                  jobject inputTokenObj) {
@@ -4771,6 +4831,8 @@ static const JNINativeMethod gInputManagerMethods[] = {
         {"enableInputDevice", "(I)V", (void*)nativeEnableInputDevice},
         {"disableInputDevice", "(I)V", (void*)nativeDisableInputDevice},
         {"reloadPointerIcons", "()V", (void*)nativeReloadPointerIcons},
+        {"setExternalDefaultMouseIcon", "(ILandroid/os/IBinder;Landroid/view/PointerIcon;)V",
+         (void*)nativeSetExternalDefaultMouseIcon},
         {"setPointerIcon", "(Landroid/view/PointerIcon;IIILandroid/os/IBinder;)Z",
          (void*)nativeSetPointerIcon},
         {"setPointerIconVisibility", "(IZ)V", (void*)nativeSetPointerIconVisibility},

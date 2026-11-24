@@ -21,6 +21,7 @@
 #define DEBUG_MOUSE_CURSOR_UPDATES 0
 
 #include "MouseCursorController.h"
+#include "MouseCursorIconPolicy.h"
 
 #include <input/Input.h>
 #include <log/log.h>
@@ -306,6 +307,16 @@ void MouseCursorController::setCustomPointerIcon(const SpriteIcon& icon) {
     updatePointerLocked();
 }
 
+void MouseCursorController::refreshDefaultMouseIcon(ui::LogicalDisplayId displayId) {
+    std::scoped_lock lock(mLock);
+    if (!mLocked.viewport.isValid() || mLocked.viewport.displayId != displayId) return;
+    mLocked.defaultMouseIcon = mContext.getPolicy()->loadDefaultMouseIcon(displayId);
+    if (useDisplayDefaultMouseIcon(mLocked.requestedPointerType, mLocked.stylusHoverMode)) {
+        mLocked.updatePointerIcon = true;
+        updatePointerLocked();
+    }
+}
+
 bool MouseCursorController::doFadingAnimationLocked(nsecs_t timestamp) REQUIRES(mLock) {
     nsecs_t frameDelay = timestamp - mContext.getAnimationTime();
     bool keepAnimating = false;
@@ -387,7 +398,10 @@ void MouseCursorController::updatePointerLocked() REQUIRES(mLock) {
                     : defaultPointerIconId;
         }
 
-        if (mLocked.resolvedPointerType == defaultPointerIconId) {
+        if (useDisplayDefaultMouseIcon(mLocked.requestedPointerType, mLocked.stylusHoverMode) &&
+            mLocked.defaultMouseIcon.isValid()) {
+            mLocked.pointerSprite->setIcon(mLocked.defaultMouseIcon);
+        } else if (mLocked.resolvedPointerType == defaultPointerIconId) {
             mLocked.pointerSprite->setIcon(mLocked.pointerIcon);
         } else {
             std::map<PointerIconStyle, SpriteIcon>::const_iterator iter =
@@ -422,6 +436,7 @@ void MouseCursorController::loadResourcesLocked(bool getAdditionalMouseResources
     sp<PointerControllerPolicyInterface> policy = mContext.getPolicy();
     policy->loadPointerResources(&mResources, mLocked.viewport.displayId);
     policy->loadPointerIcon(&mLocked.pointerIcon, mLocked.viewport.displayId);
+    mLocked.defaultMouseIcon = policy->loadDefaultMouseIcon(mLocked.viewport.displayId);
 
     mLocked.additionalMouseResources.clear();
     mLocked.animationResources.clear();

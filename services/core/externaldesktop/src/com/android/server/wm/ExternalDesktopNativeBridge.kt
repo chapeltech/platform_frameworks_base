@@ -814,6 +814,9 @@ internal object ExternalDesktopNativeBridge {
             observer.mAttrs.flags and requiredFlags != requiredFlags) return null
         return Plane(lease, window, observer).also {
             planes[dc.displayId] = it
+            observer.mInputChannelToken?.let { token ->
+                ExternalDesktopUiBridge.registerMouseObserver(lease, token)
+            }
             registerPointer(it)
             publishRoutes()
         }
@@ -859,6 +862,8 @@ internal object ExternalDesktopNativeBridge {
     private fun retirePlaneInput(plane: Plane) {
         val dc = plane.lease.dc
         val failures = ExternalDesktopCleanupFailures()
+        failures.attempt { ExternalDesktopUiBridge.retireDefaultMouseIcon(
+            plane.lease, plane.observer.mInputChannelToken) }
         failures.attempt {
             if (retiredShellInputMatches(plane.inputActivity, dc, plane.inputRetirement)) {
                 retiredShellInputs[plane.inputActivity] = plane.inputRetirement
@@ -879,6 +884,13 @@ internal object ExternalDesktopNativeBridge {
         failures.rethrowFatal()
         failures.supportedFailure?.let { throw it }
     }
+
+    /** The passive observation copy cannot make a foreground cursor request. */
+    internal fun mouseObserverToken(lease: ExternalDesktopUiBridge.NativeLease): IBinder? =
+        planes[lease.dc.displayId]?.takeIf {
+            it.lease == lease && it.observer.displayContent === lease.dc &&
+                it.observer.parentWindow === it.window && it.observer.isDrawn
+        }?.observer?.mInputChannelToken
 
     private fun retiredWindowUnclaimed(plane: Plane, window: WindowState): Boolean {
         if (window.displayContent !== plane.lease.dc || window.mActivityRecord !== plane.inputActivity) return false

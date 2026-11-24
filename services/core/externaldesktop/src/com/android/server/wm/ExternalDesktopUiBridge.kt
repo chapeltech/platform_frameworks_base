@@ -16,6 +16,7 @@ import android.view.InputChannel
 import android.view.InputEvent
 import android.view.InputEventReceiver
 import android.view.InputWindowHandle
+import android.view.PointerIcon
 import android.view.SurfaceControl
 import android.view.WindowManager
 import com.android.server.input.externaldesktop.InputNative
@@ -82,6 +83,8 @@ internal object ExternalDesktopUiBridge {
         var surface: SurfaceControl? = null
         var protectedInputSurface: SurfaceControl? = null
         var protectedInput = false
+        var mouseObserver: IBinder? = null
+        var hasDefaultMouseIcon = false
         var channel: InputChannel? = null
         var receiver: InputEventReceiver? = null
         var handle: InputWindowHandle? = null
@@ -148,8 +151,60 @@ internal object ExternalDesktopUiBridge {
      * display owner's requested pointer visibility or pin phone focus. */
     private fun reconcilePointerContainment(wm: WindowManagerService, claim: Claim) {
         if (!claimObjectsCurrent(wm, claim, claim.user, claim.generation, claim.owner)) return
+        if (claim.blank) clearDefaultMouseIcon(wm, claim)
         wm.mInputManager.setNativeDesktopPointerIconBlocked(claim.dc.displayId,
             claim.nativeMode && claim.blank)
+    }
+
+    private fun clearDefaultMouseIcon(wm: WindowManagerService, claim: Claim, retire: Boolean = false) {
+        val observer = claim.mouseObserver ?: return
+        if (!retire && !claim.hasDefaultMouseIcon) return
+        wm.mInputManager.setExternalDefaultMouseIcon(claim.dc.displayId, if (retire) null else observer, null)
+        if (retire) claim.mouseObserver = null
+        claim.hasDefaultMouseIcon = false
+    }
+
+    internal fun registerMouseObserver(lease: NativeLease, observer: IBinder) {
+        val claim = claims[lease.dc.displayId] ?: return
+        if (claim.dc !== lease.dc || claim.incarnation != lease.incarnation ||
+            claim.generation != lease.generation || claim.owner != lease.owner ||
+            claim.mouseObserver == observer) return
+        lease.dc.mWmService.mInputManager.setExternalDefaultMouseIcon(lease.dc.displayId, observer, null)
+        claim.mouseObserver = observer
+        claim.hasDefaultMouseIcon = false
+    }
+
+    internal fun retireDefaultMouseIcon(lease: NativeLease, observer: IBinder?) {
+        val claim = claims[lease.dc.displayId] ?: return
+        if (observer != null && claim.dc === lease.dc && claim.incarnation == lease.incarnation &&
+            claim.generation == lease.generation && claim.owner == lease.owner &&
+            claim.mouseObserver == observer) clearDefaultMouseIcon(lease.dc.mWmService, claim, retire = true)
+    }
+
+    @JvmStatic fun setDefaultMouseIcon(wm: WindowManagerService, display: Int, user: Int,
+        generation: Long, owner: IBinder, icon: PointerIcon?): Boolean {
+        enforceSystemUi(wm)
+        if (display <= Display.DEFAULT_DISPLAY) return false
+        if (icon != null) {
+            val bitmap = icon.bitmap ?: return false
+            if (icon.type != PointerIcon.TYPE_CUSTOM ||
+                bitmap.width !in 1..128 || bitmap.height !in 1..128) return false
+        }
+        val identity = Binder.clearCallingIdentity()
+        return try { wm.withExternalDesktopGlobalLock {
+            val claim = claims[display] ?: return@withExternalDesktopGlobalLock false
+            val dc = wm.mRoot.getDisplayContent(display) ?: return@withExternalDesktopGlobalLock false
+            val lease = nativeLease(wm, dc) ?: return@withExternalDesktopGlobalLock false
+            if (lease.user != user || lease.owner != owner || lease.generation != generation ||
+                claim.protectedInput || ExternalDesktopNativeBridge.protectedInput(wm, user))
+                return@withExternalDesktopGlobalLock false
+            val observer = ExternalDesktopNativeBridge.mouseObserverToken(lease)
+                ?: return@withExternalDesktopGlobalLock false
+            if (observer != claim.mouseObserver) return@withExternalDesktopGlobalLock false
+            wm.mInputManager.setExternalDefaultMouseIcon(display, observer, icon)
+            claim.hasDefaultMouseIcon = icon != null
+            true
+        } } finally { Binder.restoreCallingIdentity(identity) }
     }
 
     private fun beginDepartingInputBarrier(display: Int) {
@@ -419,7 +474,10 @@ internal object ExternalDesktopUiBridge {
                 val nativeTakeover = native && !claim.nativeMode
                 val newOwner = claim.generation != generation || claim.user != user || claim.owner != owner
                 if (newOwner) claim.homeDrawn = false
-                if (newOwner) retireShortcutClaim(claim)
+                if (newOwner) {
+                    clearDefaultMouseIcon(wm, claim, retire = true)
+                    retireShortcutClaim(claim)
+                }
                 unlink(claim)
                 claim.user = user; claim.generation = generation; claim.expires = expires
                 claim.installation = installation
@@ -1301,6 +1359,7 @@ internal object ExternalDesktopUiBridge {
         }
         if (claim.protectedInput != blocked) {
             claim.protectedInput = blocked
+            if (blocked) clearDefaultMouseIcon(wm, claim)
             dc.scheduleAnimation()
         }
         publishInputContainment()
@@ -1370,6 +1429,7 @@ internal object ExternalDesktopUiBridge {
         if (claim != null && claims[dc.displayId] === claim) claims.remove(dc.displayId)
         publishInputContainment()
         // Exact claim authority disappears before every fallible detach step.
+        if (claim != null) failures.attempt { clearDefaultMouseIcon(dc.mWmService, claim, retire = true) }
         if (claim != null) failures.attempt { retireShortcutClaim(claim) }
         failures.attempt { ExternalDesktopNativeBridge.onRemoved(dc) }
         if (claim != null) {

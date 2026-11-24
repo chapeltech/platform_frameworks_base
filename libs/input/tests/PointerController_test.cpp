@@ -24,10 +24,20 @@
 #include <thread>
 
 #include "input/Input.h"
+#include "../MouseCursorIconPolicy.h"
 #include "mocks/MockSprite.h"
 #include "mocks/MockSpriteController.h"
 
 namespace android {
+
+TEST(MouseCursorIconPolicyTest, OnlyUnspecifiedMouseUsesDisplayDefault) {
+    EXPECT_TRUE(useDisplayDefaultMouseIcon(PointerIconStyle::TYPE_NOT_SPECIFIED, false));
+    EXPECT_FALSE(useDisplayDefaultMouseIcon(PointerIconStyle::TYPE_NOT_SPECIFIED, true));
+    for (auto style : {PointerIconStyle::TYPE_ARROW, PointerIconStyle::TYPE_TEXT,
+                      PointerIconStyle::TYPE_CUSTOM, PointerIconStyle::TYPE_NULL}) {
+        EXPECT_FALSE(useDisplayDefaultMouseIcon(style, false));
+    }
+}
 
 enum TestCursorType {
     CURSOR_TYPE_DEFAULT = 0,

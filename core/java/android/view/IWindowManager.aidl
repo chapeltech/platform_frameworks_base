@@ -1299,4 +1299,7 @@ interface IWindowManager
     boolean setExternalDesktopKeyGrabs(int displayId, int userId, long generation,
             long expiresElapsedRealtime, in int[] grabs,
             IExternalDesktopKeyReceiver receiver);
+    /** SystemUI-only presentation policy, scoped to one live native desktop. */
+    boolean setExternalDesktopDefaultMouseIcon(int displayId, int userId, long generation,
+            IBinder owner, in @nullable PointerIcon icon);
 }

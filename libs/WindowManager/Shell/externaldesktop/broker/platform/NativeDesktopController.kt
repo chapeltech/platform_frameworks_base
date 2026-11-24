@@ -23,6 +23,7 @@ import android.os.SystemClock
 import android.os.UserHandle
 import android.util.Log
 import android.view.Display
+import android.view.PointerIcon
 import android.view.WindowManagerGlobal
 import com.android.internal.policy.IShortcutService
 import com.android.internal.policy.IExternalDesktopKeyReceiver
@@ -1392,6 +1393,15 @@ internal class NativeDesktopController(
             context.startActivityAsUser(shellLaunchIntent(component, generation, displayToken),
                 shellLaunchOptions(target.id).toBundle(), UserHandle.of(owner.user))
             waitingForShell = true; poll(this)
+        }
+
+        override fun setDefaultMouseIcon(gen: Long, displayToken: Long, icon: PointerIcon?) = enqueue(gen) {
+            if (!uiEnabled) return@enqueue
+            val target = monitors.singleOrNull {
+                it.token == displayToken && it.id > Display.DEFAULT_DISPLAY && it.secure &&
+                    it.shellGeneration == generation
+            } ?: return@enqueue
+            wm().setExternalDesktopDefaultMouseIcon(target.id, owner.user, generation, asBinder(), icon)
         }
 
         override fun applyFrame(gen: Long, request: Long, base: Long, frame: DesktopFrame?) =

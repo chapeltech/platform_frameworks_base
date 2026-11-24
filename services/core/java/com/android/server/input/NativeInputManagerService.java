@@ -275,6 +275,9 @@ interface NativeInputManagerService {
 
     void reloadPointerIcons();
 
+    void setExternalDefaultMouseIcon(int displayId, @Nullable IBinder observer,
+            @Nullable PointerIcon icon);
+
     boolean setPointerIcon(@NonNull PointerIcon icon, int displayId, int deviceId, int pointerId,
             @NonNull IBinder inputToken);
 
@@ -722,6 +725,10 @@ interface NativeInputManagerService {
 
         @Override
         public native void reloadPointerIcons();
+
+        @Override
+        public native void setExternalDefaultMouseIcon(int displayId, @Nullable IBinder observer,
+                @Nullable PointerIcon icon);
 
         @Override
         public native boolean setPointerIcon(@NonNull PointerIcon icon, int displayId, int deviceId,

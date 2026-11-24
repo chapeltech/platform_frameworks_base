@@ -261,6 +261,11 @@ void PointerController::reloadPointerResources() {
     }
 }
 
+void PointerController::refreshDefaultMouseIcon(ui::LogicalDisplayId displayId) {
+    std::scoped_lock lock(getLock());
+    mCursorController.refreshDefaultMouseIcon(displayId);
+}
+
 void PointerController::setDisplayViewport(const DisplayViewport& viewport) {
     { // acquire lock
         std::scoped_lock lock(getLock());
