@@ -1,0 +1,27 @@
+[package]
+name = "external-desktop-broker-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+license = "LGPL-2.1-or-later"
+
+[features]
+# Product selection, never inferred from the compilation architecture.
+default = []
+pixel10-shortcuts = []
+# Unpublished geometry prototype only; no JNI/Binder entrypoint or capability.
+experimental-presentations = []
+
+[lib]
+path = "src/lib.rs"
+
+[profile.release]
+overflow-checks = true
+panic = "abort"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "deny"

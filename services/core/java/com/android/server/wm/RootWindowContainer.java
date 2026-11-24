@@ -467,10 +467,14 @@ class RootWindowContainer extends WindowContainer<DisplayContent>
                 if (topFocusedDisplayId == INVALID_DISPLAY) {
                     topFocusedDisplayId = dc.getDisplayId();
                 }
-            } else if (topFocusedDisplayId == INVALID_DISPLAY && dc.mFocusedApp != null) {
+            } else if (topFocusedDisplayId == INVALID_DISPLAY
+                    && (dc.mFocusedApp != null
+                    || ExternalDesktopUiBridge.retainParkedKeyboardDisplay(mWmService, dc))) {
                 // The top-most display that has a focused app should still be the top focused
                 // display even when the app window is not ready yet (process not attached or
-                // window not added yet).
+                // window not added yet). A retired native desktop similarly
+                // retains only its previous display, with an OS-owned black
+                // input sink, rather than redirecting unbound keys to the phone.
                 topFocusedDisplayId = dc.getDisplayId();
             }
         }
@@ -1292,6 +1296,12 @@ class RootWindowContainer extends WindowContainer<DisplayContent>
     @Nullable
     private Pair<ActivityInfo, Intent> getHomeIntentAndInfoForTaskDisplayArea(
             @NonNull TaskDisplayArea taskDisplayArea, int userId) {
+        return getHomeIntentAndInfoForTaskDisplayArea(taskDisplayArea, userId, false);
+    }
+
+    @Nullable
+    private Pair<ActivityInfo, Intent> getHomeIntentAndInfoForTaskDisplayArea(
+            @NonNull TaskDisplayArea taskDisplayArea, int userId, boolean allowInstrumenting) {
         Intent homeIntent;
         ActivityInfo aInfo;
         if (taskDisplayArea == getDefaultTaskDisplayArea()
@@ -1300,7 +1310,8 @@ class RootWindowContainer extends WindowContainer<DisplayContent>
             homeIntent = mService.getHomeIntent();
             aInfo = resolveHomeActivity(userId, homeIntent);
         } else if (shouldPlaceSecondaryHomeOnDisplayArea(taskDisplayArea)) {
-            Pair<ActivityInfo, Intent> info = resolveSecondaryHomeActivity(userId, taskDisplayArea);
+            Pair<ActivityInfo, Intent> info = resolveSecondaryHomeActivity(
+                    userId, taskDisplayArea, allowInstrumenting);
             aInfo = info.first;
             homeIntent = info.second;
         } else {
@@ -1439,7 +1450,7 @@ class RootWindowContainer extends WindowContainer<DisplayContent>
         }
 
         final Pair<ActivityInfo, Intent> homeActivityIntentPair =
-                getHomeIntentAndInfoForTaskDisplayArea(taskDisplayArea, userId);
+                getHomeIntentAndInfoForTaskDisplayArea(taskDisplayArea, userId, allowInstrumenting);
 
         if (homeActivityIntentPair == null) {
             return false;
@@ -1520,6 +1531,12 @@ class RootWindowContainer extends WindowContainer<DisplayContent>
     @VisibleForTesting
     Pair<ActivityInfo, Intent> resolveSecondaryHomeActivity(int userId,
             @NonNull TaskDisplayArea taskDisplayArea) {
+        return resolveSecondaryHomeActivity(userId, taskDisplayArea, false);
+    }
+
+    @VisibleForTesting
+    Pair<ActivityInfo, Intent> resolveSecondaryHomeActivity(int userId,
+            @NonNull TaskDisplayArea taskDisplayArea, boolean allowInstrumenting) {
         if (taskDisplayArea == getDefaultTaskDisplayArea()) {
             throw new IllegalArgumentException(
                     "resolveSecondaryHomeActivity: Should not be default task container");
@@ -1575,7 +1592,7 @@ class RootWindowContainer extends WindowContainer<DisplayContent>
 
         if (aInfo != null) {
             if (!canStartHomeOnDisplayArea(aInfo, taskDisplayArea,
-                    false /* allowInstrumenting */)) {
+                    allowInstrumenting)) {
                 aInfo = null;
             }
         }

@@ -23,6 +23,15 @@
     coreApp="true">
 
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS" />
+    <!-- Release a bounded callback worker if the separately signed, sole-package
+         ExternalDesktop UID permanently backpressures its one-way Binder receive queue. -->
+    <uses-permission android:name="android.permission.KILL_UID" />
+
+    <!-- Only the independently signed, OS-pinned ExternalDesktop APK may open its consent alias. -->
+    <permission android:name="com.android.externaldesktop.permission.OPEN_SETTINGS"
+        android:protectionLevel="signature|knownSigner"
+        android:knownCerts="@array/config_externalDesktopControllerCerts" />
 
     <!-- Used to read wallpaper -->
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
@@ -457,6 +466,21 @@
              up everything else.
              TODO: Should have an android:permission attribute
              -->
+        <!-- Each Binder call authenticates the separate ExternalDesktop APK's UID and pinned signer. -->
+        <service android:name="com.android.wm.shell.externaldesktop.ExternalDesktopBrokerService"
+            android:exported="true" android:singleUser="true">
+            <intent-filter><action android:name="com.android.externaldesktop.action.BIND" /></intent-filter>
+        </service>
+        <!-- DUMP reaches a runtime-gated debug-shell diagnostics path; ordinary apps cannot start it. -->
+        <activity android:name="com.android.wm.shell.externaldesktop.ExternalDesktopSettingsActivity"
+            android:exported="true" android:permission="android.permission.DUMP"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Material.Light.NoActionBar"
+            android:label="External desktop" />
+        <activity-alias android:name="com.android.wm.shell.externaldesktop.ExternalDesktopClientSettingsActivity"
+            android:targetActivity="com.android.wm.shell.externaldesktop.ExternalDesktopSettingsActivity"
+            android:exported="true"
+            android:permission="com.android.externaldesktop.permission.OPEN_SETTINGS" />
         <service android:name="SystemUIService"
             android:exported="true"
         />

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The selected ordinary APK; an empty product configuration grants no control. -->
+    <string name="config_externalDesktopControllerPackage" translatable="false"></string>
+</resources>

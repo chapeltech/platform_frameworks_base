@@ -1,0 +1,16 @@
+package { default_applicable_licenses: ["external_desktop_license"] }
+
+// Framework-private Binder contract. The controller APK compiles these same
+// sources; adding this module does not add a public Android SDK API.
+java_library {
+    name: "ExternalDesktopSdk",
+    srcs: ["contract/src/main/aidl/**/*.aidl", "contract/src/main/kotlin/**/*.kt"],
+    aidl: { local_include_dirs: ["contract/src/main/aidl"] },
+    visibility: ["//frameworks/base/libs/WindowManager/Shell"],
+}
+
+filegroup {
+    name: "external-desktop-shell-sources",
+    srcs: ["broker/**/*.kt"],
+    visibility: ["//frameworks/base/libs/WindowManager/Shell"],
+}

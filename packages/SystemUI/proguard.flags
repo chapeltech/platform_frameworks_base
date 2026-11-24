@@ -1,5 +1,9 @@
 -include proguard_common.flags
 
+# Private JNI symbol names and the independently maintained APK's Binder ABI.
+-keep class com.android.wm.shell.externaldesktop.BrokerNative { *; }
+-keep class com.android.externaldesktop.api.** { *; }
+
 -keep class com.android.systemui.SystemUIInitializerImpl {
     *;
 }

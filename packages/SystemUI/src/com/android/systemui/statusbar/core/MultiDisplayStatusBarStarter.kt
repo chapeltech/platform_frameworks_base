@@ -63,6 +63,7 @@ constructor(
     }
 
     private fun createAndStartComponentsForDisplay(displayId: Int) {
+        if (!com.android.wm.shell.externaldesktop.ExternalDesktopNativeUi.allowStockDecorations(displayId)) return
         logger.logCreatingAndStartingComponents(displayId)
         createAndStartOrchestratorForDisplay(displayId)
         createAndStartInitializerForDisplay(displayId)

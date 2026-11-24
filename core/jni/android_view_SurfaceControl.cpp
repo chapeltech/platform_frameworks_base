@@ -2284,6 +2284,14 @@ static jlong nativeMirrorSurface(JNIEnv* env, jclass clazz, jlong mirrorOfObj, j
     return reinterpret_cast<jlong>(surface.get());
 }
 
+static jlong nativeMirrorExternalDesktopBlockedSurface(JNIEnv*, jclass, jlong mirrorOfObj) {
+    const auto client = SurfaceComposerClient::getDefault();
+    const auto surface = client->mirrorExternalDesktopBlockedSurface(reinterpret_cast<SurfaceControl*>(mirrorOfObj));
+    if (!surface) return 0;
+    surface->incStrong((void*)nativeCreate);
+    return reinterpret_cast<jlong>(surface.get());
+}
+
 static jlong nativeMirrorSurfaceWithCrop(JNIEnv* env, jclass clazz, jlong mirrorOfObj,
                                            jlong stopAtObj, jlong cropByObj) {
     sp<SurfaceComposerClient> client = SurfaceComposerClient::getDefault();
@@ -3007,6 +3015,8 @@ static const JNINativeMethod sSurfaceControlMethods[] = {
             (void*)nativeClearTransaction },
     {"nativeMirrorSurface", "(JJ)J",
             (void*)nativeMirrorSurface },
+    {"nativeMirrorExternalDesktopBlockedSurface", "(J)J",
+            (void*)nativeMirrorExternalDesktopBlockedSurface },
     {"nativeMirrorSurfaceWithCrop", "(JJJ)J",
             (void*)nativeMirrorSurfaceWithCrop },
     {"nativeSetGlobalShadowSettings", "([F[FFFF)V",

@@ -116,6 +116,12 @@ public final class InputWindowHandle {
     // Window touchable region.
     public final Region touchableRegion = new Region();
 
+    /** Private staged-atlas transport only; not the region used for dispatch.
+     * Null is absent, distinct from an explicitly empty candidate. Neither
+     * this field nor a client-created handle grants presentation authority. */
+    @Nullable
+    public Region preViewportTouchableRegion;
+
     // Flags that specify the behavior of this input window. See {@link #InputConfigFlags}.
     @InputConfigFlags
     public int inputConfig;
@@ -201,6 +207,8 @@ public final class InputWindowHandle {
         surfaceInset = other.surfaceInset;
         scaleFactor = other.scaleFactor;
         touchableRegion.set(other.touchableRegion);
+        preViewportTouchableRegion = other.preViewportTouchableRegion == null ? null
+                : new Region(other.preViewportTouchableRegion);
         inputConfig = other.inputConfig;
         touchOcclusionMode = other.touchOcclusionMode;
         ownerPid = other.ownerPid;

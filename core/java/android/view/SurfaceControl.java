@@ -129,6 +129,7 @@ public final class SurfaceControl implements Parcelable {
     private static native void nativeUpdateDefaultBufferSize(long nativeObject, int width, int height);
 
     private static native long nativeMirrorSurface(long mirrorOfObject, long stopAtObject);
+    private static native long nativeMirrorExternalDesktopBlockedSurface(long mirrorOfObject);
     private static native long nativeMirrorSurfaceWithCrop(long mirrorOfObject, long stopAtObject,
             long cropByObject);
     private static native long nativeCreateTransaction();
@@ -3088,6 +3089,19 @@ public final class SurfaceControl implements Parcelable {
         long nativeObj = nativeMirrorSurface(mirrorOf.mNativeObject, stopAtObj);
         SurfaceControl sc = new SurfaceControl();
         sc.assignNativeObject(nativeObj, "mirrorSurface");
+        return sc;
+    }
+
+    /**
+     * PRIVATE coherent-OS bootstrap: SF authenticates system_server and creates
+     * a separate immutable restrictive component before the root is published.
+     * This does not claim stage/lease authority or permit clearing stock DROP.
+     * @hide
+     */
+    public static SurfaceControl mirrorExternalDesktopBlockedSurface(@NonNull SurfaceControl source) {
+        long nativeObj = nativeMirrorExternalDesktopBlockedSurface(source.mNativeObject);
+        SurfaceControl sc = new SurfaceControl();
+        sc.assignNativeObject(nativeObj, "mirrorExternalDesktopBlockedSurface");
         return sc;
     }
 

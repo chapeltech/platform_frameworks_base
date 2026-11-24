@@ -67,10 +67,19 @@
 #include <utils/threads.h>
 
 #include <atomic>
+#include <set>
 #include <cinttypes>
 #include <map>
 #include <variant>
 #include <vector>
+#if defined(EXTERNAL_DESKTOP_EXPERIMENTAL_NATIVE_STAGE)
+#include <algorithm>
+#include <array>
+#include <memory>
+#include <optional>
+#include <android_runtime/android_view_SurfaceControl.h>
+#include <external_desktop_input_stage_authority.h>
+#endif
 
 #include "android_hardware_display_DisplayTopology.h"
 #include "android_hardware_display_DisplayViewport.h"
@@ -117,6 +126,8 @@ static struct {
     jmethodID notifyTouchpadThreeFingerTap;
     jmethodID notifySwitch;
     jmethodID notifyInputChannelBroken;
+    jmethodID notifyExternalDesktopStageBatchObserved;
+    jmethodID notifyExternalDesktopRetirementWork;
     jmethodID notifyNoFocusedWindowAnr;
     jmethodID notifyWindowUnresponsive;
     jmethodID notifyWindowResponsive;
@@ -216,6 +227,13 @@ static struct {
     jclass clazz;
     jfieldID mPtr;
 } gNativeInputManagerServiceImpl;
+
+#if defined(EXTERNAL_DESKTOP_EXPERIMENTAL_NATIVE_STAGE)
+static struct {
+    jclass clazz;
+    jmethodID identityHashCode;
+} gExternalDesktopIdentityClassInfo;
+#endif
 
 static struct {
     jclass clazz;
@@ -340,6 +358,9 @@ static std::string getStringElementFromJavaArray(JNIEnv* env, jobjectArray array
 
 // --- NativeInputManager ---
 
+#if defined(EXTERNAL_DESKTOP_EXPERIMENTAL_NATIVE_STAGE)
+class ExternalDesktopStageJavaIdentityRegistry;
+#endif
 class NativeInputManager : public virtual InputReaderPolicyInterface,
                            public virtual InputDispatcherPolicyInterface,
                            public virtual PointerControllerPolicyInterface,
@@ -353,6 +374,9 @@ public:
                        bool createInteractionProvider);
 
     inline sp<InputManagerInterface> getInputManager() const { return mInputManager; }
+#if defined(EXTERNAL_DESKTOP_EXPERIMENTAL_NATIVE_STAGE)
+    ExternalDesktopStageObject stageObjectIdentity(JNIEnv*, jobject);
+#endif
 
     void dump(std::string& dump);
 
@@ -456,6 +480,11 @@ public:
     void notifyWindowResponsive(const sp<IBinder>& token, std::optional<gui::Pid> pid) override;
     // ANR-related callbacks -- end
     void notifyInputChannelBroken(const sp<IBinder>& token) override;
+#if defined(EXTERNAL_DESKTOP_EXPERIMENTAL_NATIVE_STAGE)
+    void notifyExternalDesktopStageBatchObserved(int64_t ownerIncarnation, int64_t epoch,
+                                      int64_t generation, int64_t batchSequence) override;
+    void notifyExternalDesktopRetirementWork() override;
+#endif
     void notifyFocusChanged(const sp<IBinder>& oldToken, const sp<IBinder>& newToken) override;
     void notifySensorEvent(DeviceId deviceId, InputDeviceSensorType sensorType,
                            InputDeviceSensorAccuracy accuracy, nsecs_t timestamp,
@@ -512,6 +541,11 @@ private:
     sp<InputManagerInterface> mInputManager;
 
     jobject mServiceObj;
+#if defined(EXTERNAL_DESKTOP_EXPERIMENTAL_NATIVE_STAGE)
+    // Cold pre-dispatch JNI copying only. NEVER held with dispatcher mLock.
+    std::mutex mExternalDesktopIdentityLock;
+    std::shared_ptr<ExternalDesktopStageJavaIdentityRegistry> mExternalDesktopIdentities;
+#endif
     sp<Looper> mLooper;
 
     std::mutex mLock;
@@ -1389,6 +1423,27 @@ void NativeInputManager::notifyWindowResponsive(const sp<IBinder>& token,
                         pid.value_or(gui::Pid{0}).val(), pid.has_value());
     checkAndClearExceptionFromCallback(env, "notifyWindowResponsive");
 }
+
+#if defined(EXTERNAL_DESKTOP_EXPERIMENTAL_NATIVE_STAGE)
+void NativeInputManager::notifyExternalDesktopRetirementWork() {
+    JNIEnv* env = jniEnv();
+    ScopedLocalFrame localFrame(env);
+    env->CallVoidMethod(mServiceObj, gServiceClassInfo.notifyExternalDesktopRetirementWork);
+    checkAndClearExceptionFromCallback(env, "notifyExternalDesktopRetirementWork");
+}
+
+void NativeInputManager::notifyExternalDesktopStageBatchObserved(int64_t ownerIncarnation,
+        int64_t epoch, int64_t generation, int64_t batchSequence) {
+    // Called ONLY after dispatcher unlock. Java posts a weak listener wakeup;
+    // this call transfers no frame, native handle or borrowed authority.
+    JNIEnv* env = jniEnv();
+    ScopedLocalFrame localFrame(env);
+    env->CallVoidMethod(mServiceObj, gServiceClassInfo.notifyExternalDesktopStageBatchObserved,
+            static_cast<jlong>(ownerIncarnation), static_cast<jlong>(epoch),
+            static_cast<jlong>(generation), static_cast<jlong>(batchSequence));
+    checkAndClearExceptionFromCallback(env, "notifyExternalDesktopStageBatchObserved");
+}
+#endif
 
 void NativeInputManager::notifyInputChannelBroken(const sp<IBinder>& token) {
 #if DEBUG_INPUT_DISPATCHER_POLICY
@@ -2489,6 +2544,969 @@ static void nativeSetDisplayTopology(JNIEnv* env, jobject nativeImplObj,
                                      jobject displayTopologyObj) {
     NativeInputManager* im = getNativeInputManager(env, nativeImplObj);
     im->setDisplayTopology(env, displayTopologyObj);
+}
+
+static jboolean nativeCollectExternalDesktopRetiredClaims(JNIEnv* env, jobject nativeImplObj) {
+#if defined(EXTERNAL_DESKTOP_EXPERIMENTAL_NATIVE_STAGE)
+    if (env->ExceptionCheck()) return false;
+    NativeInputManager* im = getNativeInputManager(env, nativeImplObj);
+    // Java guards the existing I/O looper. Dispatcher unlocks around every
+    // lifetime-token query and independently rejoins actual native evidence.
+    return im->getInputManager()->getDispatcher().collectExternalDesktopRetiredClaims();
+#else
+    return false;
+#endif
+}
+
+static jboolean nativeLendExternalDesktopStageAuthority(JNIEnv* env, jobject nativeImplObj,
+        jint expectedClientUid, jint userId, jlong generation, jlong observedAt,
+        jbyteArray signerArray, jlongArray topologyArray, jlongArray expiresArray) {
+#if defined(EXTERNAL_DESKTOP_EXPERIMENTAL_NATIVE_STAGE)
+    // Stack COPIES only. No JNI reference, critical/pinned Java array or WMS
+    // witness survives this call or crosses into a dispatcher callback.
+    if (env->ExceptionCheck() || !signerArray || !topologyArray || !expiresArray) return false;
+    const jsize signerSize = env->GetArrayLength(signerArray);
+    const jsize topologySize = env->GetArrayLength(topologyArray);
+    const jsize expiresSize = env->GetArrayLength(expiresArray);
+    if (env->ExceptionCheck() || signerSize != 32 || topologySize < 14 || topologySize > 86 ||
+        expiresSize < 1 || expiresSize > 9) return false;
+    std::array<jbyte, 32> signer{};
+    std::array<int64_t, 86> topology{};
+    std::array<int64_t, 9> expires{};
+    env->GetByteArrayRegion(signerArray, 0, signerSize, signer.data());
+    if (env->ExceptionCheck()) return false;
+    env->GetLongArrayRegion(topologyArray, 0, topologySize, topology.data());
+    if (env->ExceptionCheck()) return false;
+    env->GetLongArrayRegion(expiresArray, 0, expiresSize, expires.data());
+    if (env->ExceptionCheck()) return false;
+    ExternalDesktopStageLeaseView view{};
+    view.expected_client_uid = expectedClientUid;
+    view.user = userId;
+    view.generation = generation;
+    view.observed_at = observedAt;
+    for (size_t i = 0; i < signer.size(); ++i) view.signer[i] = static_cast<uint8_t>(signer[i]);
+    view.topology_snapshot = {topology.data(), static_cast<size_t>(topologySize)};
+    view.expires_by_display = {expires.data(), static_cast<size_t>(expiresSize)};
+    NativeInputManager* im = getNativeInputManager(env, nativeImplObj);
+    if (!im || env->ExceptionCheck()) return false;
+    // Real dispatcher acquires mLock before entering existing UI_CLAIMS.
+    return im->getInputManager()->getDispatcher().lendExternalDesktopStageAuthority(view);
+#else
+    return false; // Normal builds have no lender, Rust reference or activation.
+#endif
+}
+
+#if defined(EXTERNAL_DESKTOP_EXPERIMENTAL_NATIVE_STAGE)
+// No Java object is retained in native epoch state. Both exact immutable ticket
+// objects remain local JNI references throughout the call. NativeImpl has a
+// final mPtr and nativeInit is process-once; a scalar from another incarnation
+// can never substitute for this mandatory object identity fence.
+static bool exactExternalDesktopStageObjects(JNIEnv* env, jobject self, jobject owner,
+                                   jobject expectedFrame, jobject frame) {
+    return !env->ExceptionCheck() && owner && expectedFrame && frame &&
+            env->IsSameObject(self, owner) && env->IsSameObject(expectedFrame, frame) &&
+            !env->ExceptionCheck();
+}
+
+template <typename Action>
+static bool withExternalDesktopStageView(JNIEnv* env, jobject self, jint uid, jint user,
+                               jlong generation, jlong now, jbyteArray signerArray,
+                               jlongArray topologyArray, jlongArray expiresArray, Action action) {
+    if (env->ExceptionCheck() || !signerArray || !topologyArray || !expiresArray) return false;
+    const jsize signerSize = env->GetArrayLength(signerArray);
+    const jsize topologySize = env->GetArrayLength(topologyArray);
+    const jsize expiresSize = env->GetArrayLength(expiresArray);
+    if (env->ExceptionCheck() || signerSize != 32 || topologySize < 14 || topologySize > 86 ||
+        expiresSize < 1 || expiresSize > 9) return false;
+    std::array<jbyte, 32> signer{};
+    std::array<int64_t, 86> topology{};
+    std::array<int64_t, 9> expires{};
+    env->GetByteArrayRegion(signerArray, 0, signerSize, signer.data());
+    if (env->ExceptionCheck()) return false;
+    env->GetLongArrayRegion(topologyArray, 0, topologySize, topology.data());
+    if (env->ExceptionCheck()) return false;
+    env->GetLongArrayRegion(expiresArray, 0, expiresSize, expires.data());
+    if (env->ExceptionCheck()) return false;
+    ExternalDesktopStageLeaseView view{};
+    view.expected_client_uid = uid;
+    view.user = user;
+    view.generation = generation;
+    view.observed_at = now;
+    for (size_t i = 0; i < signer.size(); ++i) view.signer[i] = static_cast<uint8_t>(signer[i]);
+    view.topology_snapshot = {topology.data(), static_cast<size_t>(topologySize)};
+    view.expires_by_display = {expires.data(), static_cast<size_t>(expiresSize)};
+    NativeInputManager* im = getNativeInputManager(env, self);
+    return im && !env->ExceptionCheck() && action(im->getInputManager()->getDispatcher(), view);
+}
+#endif
+
+static jlongArray nativeReserveExternalDesktopStageSubmission(JNIEnv* env, jobject self,
+        jobject owner, jobject frame, jint uid, jint user, jlong generation, jlong now,
+        jbyteArray signer, jlongArray topology, jlongArray expires) {
+#if defined(EXTERNAL_DESKTOP_EXPERIMENTAL_NATIVE_STAGE)
+    if (!exactExternalDesktopStageObjects(env, self, owner, frame, frame)) return nullptr;
+    ExternalDesktopStageEpochTicket ticket{};
+    if (!withExternalDesktopStageView(env, self, uid, user, generation, now, signer, topology, expires,
+            [&](InputDispatcherInterface& dispatcher, const ExternalDesktopStageLeaseView& view) {
+                return dispatcher.reserveExternalDesktopStageSubmission(view, &ticket);
+            })) return nullptr;
+    if (ticket.owner == 0 || ticket.owner > static_cast<uint64_t>(INT64_MAX) || ticket.epoch <= 0 ||
+        ticket.generation != generation) return nullptr;
+    const std::array<jlong, 2> values{static_cast<jlong>(ticket.owner), ticket.epoch};
+    jlongArray out = env->NewLongArray(static_cast<jsize>(values.size()));
+    if (!out || env->ExceptionCheck()) return nullptr;
+    env->SetLongArrayRegion(out, 0, static_cast<jsize>(values.size()), values.data());
+    return env->ExceptionCheck() ? nullptr : out;
+#else
+    return nullptr;
+#endif
+}
+
+#if defined(EXTERNAL_DESKTOP_EXPERIMENTAL_NATIVE_STAGE)
+namespace {
+// Same JavaVM-based global-reference lifecycle as platform SurfaceControl's
+// JGlobalRefHolder. Never retain a thread-affine JNIEnv/ScopedLocalRef. All
+// methods/destruction run OUTSIDE external_desktop_input_with_wms_authority's callback.
+class ExternalDesktopRosterEnv final {
+public:
+    explicit ExternalDesktopRosterEnv(JavaVM* vm) : mVm(vm) {
+        const jint result = vm->GetEnv(reinterpret_cast<void**>(&mEnv), JNI_VERSION_1_6);
+        if (result == JNI_EDETACHED) {
+            LOG_ALWAYS_FATAL_IF(vm->AttachCurrentThreadAsDaemon(&mEnv, nullptr) != JNI_OK,
+                                "Unable to attach for private roster reference cleanup");
+            mAttached = true;
+        } else {
+            LOG_ALWAYS_FATAL_IF(result != JNI_OK, "Unavailable JavaVM for private roster refs");
+        }
+    }
+    ~ExternalDesktopRosterEnv() { if (mAttached) mVm->DetachCurrentThread(); }
+    JNIEnv* get() const { return mEnv; }
+private:
+    JavaVM* mVm;
+    JNIEnv* mEnv = nullptr; // stack-only, never a retained roster member
+    bool mAttached = false;
+};
+
+} // namespace
+
+class ExternalDesktopJavaObjectIdentity final : public ExternalDesktopStageObjectIdentity {
+public:
+    ExternalDesktopJavaObjectIdentity(JavaVM* vm, jobject object) : mVm(vm), mObject(object) {}
+    ~ExternalDesktopJavaObjectIdentity() override {
+        ExternalDesktopRosterEnv current(mVm);
+        current.get()->DeleteWeakGlobalRef(mObject);
+    }
+    bool is(JNIEnv* env, jobject object) const { return env->IsSameObject(mObject, object); }
+private:
+    JavaVM* mVm;
+    jweak mObject; // Native identity persists; Java referent/resources are NOT pinned by history.
+};
+
+// Bounded weak cache ONLY: hashes select collision buckets, never identities.
+// The pure bucket algorithm is also used verbatim by the focused host controls.
+template <typename Identity, size_t MaxEntries = 32768, size_t MaxBucket = 64>
+class ExternalDesktopWeakIdentityIndex final {
+    using Reference = std::shared_ptr<const Identity>;
+    using Bucket = std::vector<std::weak_ptr<const Identity>>;
+    using Buckets = std::map<int32_t, Bucket>;
+    using Iterator = typename Buckets::iterator;
+public:
+    ExternalDesktopWeakIdentityIndex() = default;
+    ExternalDesktopWeakIdentityIndex(const ExternalDesktopWeakIdentityIndex&) = delete;
+    ExternalDesktopWeakIdentityIndex& operator=(const ExternalDesktopWeakIdentityIndex&) = delete;
+    // equal returns nullopt on a JNI exception. Always test existing witnesses
+    // BEFORE capacity: a collision overflow cannot invalidate an old witness.
+    template <typename Equal, typename Create>
+    Reference get(int32_t hash, Equal equal, Create create) {
+        sweepOne(); // At most one <=64-entry bucket, never a global cold walk.
+        auto found = mBuckets.find(hash);
+        if (found != mBuckets.end()) found = prune(found);
+        if (found != mBuckets.end()) {
+            for (const auto& weak : found->second) {
+                auto saved = weak.lock();
+                if (!saved) continue;
+                const std::optional<bool> same = equal(*saved);
+                if (!same) return {};
+                if (*same) return saved;
+            }
+            if (found->second.size() >= MaxBucket) return {};
+        }
+        if (mEntries >= MaxEntries) return {};
+        auto result = create();
+        if (!result) return {};
+        mBuckets[hash].push_back(result);
+        ++mEntries;
+        return result;
+    }
+private:
+    Iterator prune(Iterator it) {
+        auto& bucket = it->second;
+        const size_t before = bucket.size();
+        bucket.erase(std::remove_if(bucket.begin(), bucket.end(),
+            [](const auto& weak) { return weak.expired(); }), bucket.end());
+        mEntries -= before - bucket.size();
+        if (!bucket.empty()) return it;
+        if (mSweep == it) ++mSweep;
+        mBuckets.erase(it);
+        return mBuckets.end();
+    }
+    void sweepOne() {
+        if (mBuckets.empty()) return;
+        if (mSweep == mBuckets.end()) mSweep = mBuckets.begin();
+        const auto current = mSweep++;
+        prune(current);
+    }
+    Buckets mBuckets;
+    Iterator mSweep = mBuckets.end();
+    size_t mEntries = 0;
+};
+
+class ExternalDesktopStageJavaIdentityRegistry final {
+public:
+    ExternalDesktopStageObject get(JNIEnv* env, jobject object, int32_t hash) {
+        if (!object || env->ExceptionCheck()) return {};
+        return mObjects.get(hash, [&](const ExternalDesktopJavaObjectIdentity& saved) -> std::optional<bool> {
+            const bool same = saved.is(env, object);
+            return env->ExceptionCheck() ? std::nullopt : std::optional<bool>{same};
+        }, [&]() -> std::shared_ptr<const ExternalDesktopJavaObjectIdentity> {
+            JavaVM* vm = nullptr;
+            if (env->GetJavaVM(&vm) != JNI_OK) return {};
+            jweak global = env->NewWeakGlobalRef(object);
+            if (!global || env->ExceptionCheck()) return {};
+            return std::make_shared<const ExternalDesktopJavaObjectIdentity>(vm, global);
+        });
+    }
+private:
+    // Native identity witnesses persist; Java weak referents may clear.
+    // Neither GC nor weak-cache pruning is claim
+    // retirement. Full buckets/global capacity refuse without evicting history;
+    // unswept expired buckets may conservatively backpressure until revisited.
+    ExternalDesktopWeakIdentityIndex<ExternalDesktopJavaObjectIdentity> mObjects;
+};
+
+ExternalDesktopStageObject NativeInputManager::stageObjectIdentity(JNIEnv* env, jobject object) {
+    if (!object || env->ExceptionCheck()) return {};
+    // The exact platform static method cannot invoke an app's hashCode/equals. Its
+    // result is ONLY a candidate-bucket locator, including negative/zero hashes.
+    const jint hash = env->CallStaticIntMethod(gExternalDesktopIdentityClassInfo.clazz,
+                                             gExternalDesktopIdentityClassInfo.identityHashCode, object);
+    if (env->ExceptionCheck()) return {};
+    std::scoped_lock guard(mExternalDesktopIdentityLock);
+    if (!mExternalDesktopIdentities) mExternalDesktopIdentities = std::make_shared<ExternalDesktopStageJavaIdentityRegistry>();
+    return mExternalDesktopIdentities->get(env, object, hash);
+}
+
+namespace {
+class ExternalDesktopJavaRosterReferences final : public ExternalDesktopStageRosterReferences {
+public:
+    ExternalDesktopJavaRosterReferences(JavaVM* vm, jobject packet, std::array<ExternalDesktopStageObject, 3> identities)
+          : mVm(vm), mPacket(packet), mIdentities(std::move(identities)) {}
+    ~ExternalDesktopJavaRosterReferences() override {
+        ExternalDesktopRosterEnv current(mVm);
+        current.get()->DeleteGlobalRef(mPacket);
+    }
+    const void* implementation() const override { return &sImplementation; }
+    bool same(const ExternalDesktopStageRosterReferences& other) const override {
+        if (other.implementation() != implementation()) return false;
+        const auto& rhs = static_cast<const ExternalDesktopJavaRosterReferences&>(other);
+        // Resolved by IsSameObject BEFORE mLock; native-reference equality only.
+        return mVm == rhs.mVm && mIdentities == rhs.mIdentities;
+    }
+private:
+    inline static const char sImplementation = 0;
+    JavaVM* mVm;
+    jobject mPacket; // ONE owning global Object[3], no JNI environment pointer
+    std::array<ExternalDesktopStageObject, 3> mIdentities;
+};
+
+static std::optional<ExternalDesktopStageRoster> copyExternalDesktopStageRoster(JNIEnv* env, jobject self,
+        jobject frame, jobject value) {
+    if (!value || env->ExceptionCheck()) return std::nullopt;
+    NativeInputManager* nativeOwner = getNativeInputManager(env, self);
+    if (!nativeOwner || env->ExceptionCheck()) return std::nullopt;
+    std::array<ExternalDesktopStageObject, 3> packetIdentities{
+        nativeOwner->stageObjectIdentity(env, self), nativeOwner->stageObjectIdentity(env, frame),
+        nativeOwner->stageObjectIdentity(env, value)};
+    if (std::any_of(packetIdentities.begin(), packetIdentities.end(), [](const auto& identity) { return !identity; })) return std::nullopt;
+    ScopedLocalRef<jclass> clazz(env, env->FindClass("com/android/server/input/InputManagerInternal$ExternalDesktopStageRoster"));
+    if (!clazz.get() || env->ExceptionCheck() || !env->IsInstanceOf(value, clazz.get())) return std::nullopt;
+    ScopedLocalRef<jclass> taskClass(env, env->FindClass("com/android/server/wm/Task"));
+    ScopedLocalRef<jclass> windowClass(env, env->FindClass("com/android/server/wm/WindowState"));
+    if (!taskClass.get() || !windowClass.get() || env->ExceptionCheck()) return std::nullopt;
+    const auto field = [&](const char* name, const char* type) -> jobject {
+        if (env->ExceptionCheck()) return nullptr;
+        const jfieldID id = env->GetFieldID(clazz.get(), name, type);
+        return id && !env->ExceptionCheck() ? env->GetObjectField(value, id) : nullptr;
+    };
+    ScopedLocalRef<jobject> capturedFrame(env, field("frame", "Ljava/lang/Object;"));
+    if (env->ExceptionCheck() || !capturedFrame.get() || !env->IsSameObject(capturedFrame.get(), frame)) return std::nullopt;
+    ScopedLocalRef<jobjectArray> tasks(env, static_cast<jobjectArray>(field("tasks", "[Ljava/lang/Object;")));
+    ScopedLocalRef<jobjectArray> taskSurfaces(env, static_cast<jobjectArray>(field("taskSurfaces", "[Landroid/view/SurfaceControl;")));
+    ScopedLocalRef<jobjectArray> activities(env, static_cast<jobjectArray>(field("activities", "[Ljava/lang/Object;")));
+    ScopedLocalRef<jobjectArray> windows(env, static_cast<jobjectArray>(field("windows", "[Ljava/lang/Object;")));
+    ScopedLocalRef<jobjectArray> parents(env, static_cast<jobjectArray>(field("parents", "[Ljava/lang/Object;")));
+    ScopedLocalRef<jobjectArray> surfaces(env, static_cast<jobjectArray>(field("surfaces", "[Landroid/view/SurfaceControl;")));
+    ScopedLocalRef<jobjectArray> channels(env, static_cast<jobjectArray>(field("channels", "[Landroid/os/IBinder;")));
+    ScopedLocalRef<jobjectArray> clients(env, static_cast<jobjectArray>(field("clients", "[Landroid/os/IBinder;")));
+    ScopedLocalRef<jlongArray> displays(env, static_cast<jlongArray>(field("displays", "[J")));
+    ScopedLocalRef<jlongArray> taskTokens(env, static_cast<jlongArray>(field("taskTokens", "[J")));
+    ScopedLocalRef<jintArray> uids(env, static_cast<jintArray>(field("uids", "[I")));
+    ScopedLocalRef<jintArray> offsets(env, static_cast<jintArray>(field("offsets", "[I")));
+    ScopedLocalRef<jintArray> facts(env, static_cast<jintArray>(field("facts", "[I")));
+    if (env->ExceptionCheck() || !tasks.get() || !taskSurfaces.get() || !activities.get() ||
+            !windows.get() || !parents.get() || !surfaces.get() || !channels.get() || !clients.get() ||
+            !displays.get() || !taskTokens.get() || !uids.get() || !offsets.get() || !facts.get()) return std::nullopt;
+    const jsize t = env->GetArrayLength(tasks.get()), n = env->GetArrayLength(windows.get());
+    if (env->ExceptionCheck() || t < 0 || t > 128 || n < 0 || n > 8192 ||
+            env->GetArrayLength(taskSurfaces.get()) != t || env->GetArrayLength(displays.get()) != t || env->GetArrayLength(taskTokens.get()) != t ||
+            env->GetArrayLength(uids.get()) != t || env->GetArrayLength(offsets.get()) != t + 1 ||
+            env->GetArrayLength(activities.get()) != n || env->GetArrayLength(parents.get()) != n ||
+            env->GetArrayLength(surfaces.get()) != n || env->GetArrayLength(channels.get()) != n ||
+            env->GetArrayLength(clients.get()) != n || env->GetArrayLength(facts.get()) != n * 6 ||
+            env->ExceptionCheck()) return std::nullopt;
+    std::vector<jlong> displayValues(t), taskTokenValues(t);
+    std::vector<jint> uidValues(t), offsetValues(t + 1), factValues(n * 6);
+    if (t > 0) {
+        env->GetLongArrayRegion(displays.get(), 0, t, displayValues.data());
+        if (env->ExceptionCheck()) return std::nullopt;
+        env->GetLongArrayRegion(taskTokens.get(), 0, t, taskTokenValues.data());
+        if (env->ExceptionCheck()) return std::nullopt;
+        env->GetIntArrayRegion(uids.get(), 0, t, uidValues.data());
+        if (env->ExceptionCheck()) return std::nullopt;
+    }
+    env->GetIntArrayRegion(offsets.get(), 0, t + 1, offsetValues.data());
+    if (env->ExceptionCheck()) return std::nullopt;
+    if (n > 0) env->GetIntArrayRegion(facts.get(), 0, n * 6, factValues.data());
+    if (env->ExceptionCheck() || offsetValues.front() != 0 || offsetValues.back() != n) return std::nullopt;
+    ExternalDesktopStageRoster result;
+    result.nativeOwnerIdentity = packetIdentities[0];
+    result.tasks.reserve(t); result.windows.reserve(n);
+    const auto element = [&](jobjectArray array, jsize index) -> jobject {
+        return env->ExceptionCheck() ? nullptr : env->GetObjectArrayElement(array, index);
+    };
+    for (jsize i = 0; i < t; ++i) {
+        ScopedLocalRef<jobject> task(env, element(tasks.get(), i));
+        ScopedLocalRef<jobject> surface(env, element(taskSurfaces.get(), i));
+        if (env->ExceptionCheck()) return std::nullopt;
+        SurfaceControl* native = android_view_SurfaceControl_getNativeSurfaceControl(env, surface.get());
+        if (env->ExceptionCheck() || !task.get() || !env->IsInstanceOf(task.get(), taskClass.get()) || !native || offsetValues[i] < 0 ||
+                offsetValues[i + 1] < offsetValues[i] || offsetValues[i + 1] > n ||
+                offsetValues[i + 1] - offsetValues[i] > 256) return std::nullopt;
+        auto identity = nativeOwner->stageObjectIdentity(env, task.get());
+        if (!identity || taskTokenValues[i] <= 0 || env->ExceptionCheck()) return std::nullopt;
+        result.tasks.push_back({displayValues[i], uidValues[i], static_cast<size_t>(offsetValues[i]),
+            static_cast<size_t>(offsetValues[i + 1]), sp<SurfaceControl>::fromExisting(native), native->getLayerId(),
+            taskTokenValues[i], std::move(identity)});
+    }
+    for (jsize i = 0; i < n; ++i) {
+        ScopedLocalRef<jobject> window(env, element(windows.get(), i));
+        ScopedLocalRef<jobject> activity(env, element(activities.get(), i));
+        ScopedLocalRef<jobject> surface(env, element(surfaces.get(), i));
+        ScopedLocalRef<jobject> channel(env, element(channels.get(), i));
+        ScopedLocalRef<jobject> client(env, element(clients.get(), i));
+        if (env->ExceptionCheck()) return std::nullopt;
+        SurfaceControl* native = android_view_SurfaceControl_getNativeSurfaceControl(env, surface.get());
+        if (env->ExceptionCheck() || !window.get() || !env->IsInstanceOf(window.get(), windowClass.get()) || !activity.get() || !client.get() ||
+                (surface.get() && !native)) return std::nullopt;
+        const sp<IBinder> channelBinder = ibinderForJavaObject(env, channel.get());
+        if (env->ExceptionCheck()) return std::nullopt;
+        const sp<IBinder> clientBinder = ibinderForJavaObject(env, client.get());
+        if (env->ExceptionCheck()) return std::nullopt;
+        const auto* f = factValues.data() + i * 6;
+        const auto task = std::find_if(result.tasks.begin(), result.tasks.end(), [i](const auto& row) {
+            return static_cast<size_t>(i) >= row.start && static_cast<size_t>(i) < row.end;
+        });
+        auto identity = nativeOwner->stageObjectIdentity(env, window.get());
+        if (task == result.tasks.end() || !identity || env->ExceptionCheck()) return std::nullopt;
+        result.windows.push_back({native ? sp<SurfaceControl>::fromExisting(native) : nullptr,
+            channelBinder, clientBinder,
+            f[0], f[1], f[2], f[3], f[4], static_cast<uint32_t>(f[5]), task->taskIdentity, std::move(identity)});
+        if (env->ExceptionCheck()) return std::nullopt;
+    }
+    // One global packet owns ALL exact Java object references. Its native
+    // SurfaceControls/Binder columns are independently owning references too.
+    ScopedLocalRef<jclass> objectClass(env, env->FindClass("java/lang/Object"));
+    if (!objectClass.get() || env->ExceptionCheck()) return std::nullopt;
+    ScopedLocalRef<jobjectArray> packet(env, env->NewObjectArray(3, objectClass.get(), nullptr));
+    if (!packet.get() || env->ExceptionCheck()) return std::nullopt;
+    env->SetObjectArrayElement(packet.get(), 0, self);
+    env->SetObjectArrayElement(packet.get(), 1, frame);
+    env->SetObjectArrayElement(packet.get(), 2, value);
+    JavaVM* vm = nullptr;
+    if (env->ExceptionCheck() || env->GetJavaVM(&vm) != JNI_OK) return std::nullopt;
+    jobject global = env->NewGlobalRef(packet.get());
+    if (!global || env->ExceptionCheck()) return std::nullopt;
+    result.references = std::make_shared<ExternalDesktopJavaRosterReferences>(vm, global, std::move(packetIdentities));
+    return result;
+}
+} // namespace
+#endif
+
+static jboolean nativeObserveExternalDesktopStageRoster(JNIEnv* env, jobject self,
+        jobject owner, jobject expectedFrame, jobject frame, jobject roster,
+        jlong incarnation, jlong epoch, jlong generation, jlong token, jlong serial,
+        jint uid, jint user, jlong now, jbyteArray signer, jlongArray topology,
+        jlongArray expires, jint operation) {
+#if defined(EXTERNAL_DESKTOP_EXPERIMENTAL_NATIVE_STAGE)
+    if (!exactExternalDesktopStageObjects(env, self, owner, expectedFrame, frame) || incarnation <= 0 ||
+            operation < 0 || operation > 2) return false;
+    auto copied = copyExternalDesktopStageRoster(env, self, frame, roster);
+    if (!copied || env->ExceptionCheck()) return false;
+    const auto packet = std::make_shared<const ExternalDesktopStageRoster>(std::move(*copied));
+    const ExternalDesktopStageEpochTicket ticket{static_cast<uint64_t>(incarnation), epoch, generation};
+    return withExternalDesktopStageView(env, self, uid, user, generation, now, signer, topology, expires,
+            [&](InputDispatcherInterface& dispatcher, const ExternalDesktopStageLeaseView& view) {
+                return dispatcher.observeExternalDesktopStageRoster(view, ticket, token, serial, packet, operation);
+            });
+#else
+    return false;
+#endif
+}
+
+#if defined(EXTERNAL_DESKTOP_EXPERIMENTAL_NATIVE_STAGE)
+static std::shared_ptr<const ExternalDesktopTaskRootObservation> copyExternalDesktopStageRoot(JNIEnv* env,
+        NativeInputManager* im,jobject self,jobject frame,jobject roster,jobject value,
+        const std::shared_ptr<const ExternalDesktopStageRoster>& copied,jlong incarnation,jlong epoch,
+        jlong generation,jint user) {
+    if (!value || !copied) return {};
+    ScopedLocalRef<jclass> clazz(env,env->FindClass("com/android/server/input/InputManagerInternal$ExternalDesktopStageRoot"));
+    ScopedLocalRef<jclass> producerClass(env,env->FindClass("com/android/server/wm/ExternalDesktopNativeBridge$LayerPresentation"));
+    ScopedLocalRef<jclass> taskClass(env,env->FindClass("com/android/server/wm/Task"));
+    if (!im || !clazz.get() || !producerClass.get() || !taskClass.get() || env->ExceptionCheck() ||
+            !env->IsInstanceOf(value,clazz.get())) return {};
+    const auto field=[&](const char* name,const char* type)->jobject {
+        if (env->ExceptionCheck()) return nullptr;
+        const auto id=env->GetFieldID(clazz.get(),name,type);
+        return id && !env->ExceptionCheck() ? env->GetObjectField(value,id):nullptr;
+    };
+    ScopedLocalRef<jobject> capturedFrame(env,field("frame","Ljava/lang/Object;"));
+    ScopedLocalRef<jobject> capturedRoster(env,field("roster","Lcom/android/server/input/InputManagerInternal$ExternalDesktopStageRoster;"));
+    ScopedLocalRef<jobject> capturedSubmission(env,field("submission","Ljava/lang/Object;"));
+    jobject submission=capturedSubmission.get();
+    ScopedLocalRef<jobject> producer(env,field("producer","Ljava/lang/Object;"));
+    ScopedLocalRef<jobject> task(env,field("task","Ljava/lang/Object;"));
+    ScopedLocalRef<jobject> source(env,field("source","Landroid/view/SurfaceControl;"));
+    ScopedLocalRef<jobject> root(env,field("root","Landroid/view/SurfaceControl;"));
+    ScopedLocalRef<jobject> parent(env,field("destinationParent","Landroid/view/SurfaceControl;"));
+    ScopedLocalRef<jlongArray> endpoints(env,static_cast<jlongArray>(field("endpoints","[J")));
+    ScopedLocalRef<jintArray> geometry(env,static_cast<jintArray>(field("geometry","[I")));
+    if (env->ExceptionCheck() || !capturedFrame.get() || !capturedRoster.get() || !capturedSubmission.get() ||
+            !producer.get() || !task.get() || !source.get() || !root.get() || !parent.get() ||
+            !endpoints.get() || !geometry.get() || !env->IsSameObject(capturedFrame.get(),frame) ||
+            !env->IsSameObject(capturedRoster.get(),roster) || !env->IsSameObject(capturedSubmission.get(),submission) ||
+            !env->IsInstanceOf(producer.get(),producerClass.get()) || !env->IsInstanceOf(task.get(),taskClass.get()) ||
+            env->GetArrayLength(endpoints.get())!=4 || env->GetArrayLength(geometry.get())!=8 || env->ExceptionCheck()) return {};
+    const auto producerField=[&](const char* name,const char* type)->jobject {
+        if (env->ExceptionCheck()) return nullptr;
+        const auto id=env->GetFieldID(producerClass.get(),name,type);
+        return id && !env->ExceptionCheck() ? env->GetObjectField(producer.get(),id):nullptr;
+    };
+    ScopedLocalRef<jobject> actualRoot(env,producerField("mirror","Landroid/view/SurfaceControl;"));
+    ScopedLocalRef<jobject> actualFrame(env,producerField("frame","Lcom/android/server/wm/ExternalDesktopNativeBridge$LayerFrame;"));
+    ScopedLocalRef<jobject> actualSubmission(env,producerField("publication","Lcom/android/server/wm/ExternalDesktopNativeBridge$LayerSubmission;"));
+    if (env->ExceptionCheck() || !actualRoot.get() || !actualFrame.get() || !actualSubmission.get() ||
+            !env->IsSameObject(actualRoot.get(),root.get()) || !env->IsSameObject(actualFrame.get(),frame) ||
+            !env->IsSameObject(actualSubmission.get(),submission)) return {};
+    const auto objectField=[&](jobject object,const char* name,const char* type)->jobject {
+        if (!object || env->ExceptionCheck()) return nullptr;
+        ScopedLocalRef<jclass> typeClass(env,env->GetObjectClass(object));
+        const auto id=typeClass.get() ? env->GetFieldID(typeClass.get(),name,type):nullptr;
+        return id && !env->ExceptionCheck() ? env->GetObjectField(object,id):nullptr;
+    };
+    ScopedLocalRef<jobject> entry(env,producerField("entry","Lcom/android/server/wm/ExternalDesktopNativeBridge$LayerTask;"));
+    ScopedLocalRef<jobject> sourceDisplay(env,producerField("source","Lcom/android/server/wm/ExternalDesktopNativeBridge$LayerDisplay;"));
+    ScopedLocalRef<jobject> destinationDisplay(env,producerField("destination","Lcom/android/server/wm/ExternalDesktopNativeBridge$LayerDisplay;"));
+    ScopedLocalRef<jobject> entryTask(env,objectField(entry.get(),"task","Lcom/android/server/wm/Task;"));
+    ScopedLocalRef<jobject> entrySource(env,objectField(entry.get(),"surface","Landroid/view/SurfaceControl;"));
+    ScopedLocalRef<jobject> destinationParent(env,objectField(destinationDisplay.get(),"areaSurface","Landroid/view/SurfaceControl;"));
+    ScopedLocalRef<jobject> sourceLease(env,objectField(sourceDisplay.get(),"lease","Lcom/android/server/wm/ExternalDesktopUiBridge$NativeLease;"));
+    ScopedLocalRef<jobject> destinationLease(env,objectField(destinationDisplay.get(),"lease","Lcom/android/server/wm/ExternalDesktopUiBridge$NativeLease;"));
+    if (!entryTask.get() || !entrySource.get() || !destinationParent.get() || !sourceLease.get() || !destinationLease.get() ||
+            !env->IsSameObject(entryTask.get(),task.get()) || !env->IsSameObject(entrySource.get(),source.get()) ||
+            !env->IsSameObject(destinationParent.get(),parent.get()) || env->ExceptionCheck()) return {};
+    ScopedLocalRef<jclass> submissionClass(env,env->GetObjectClass(submission));
+    ScopedLocalRef<jclass> ticketClass(env,env->FindClass("com/android/server/input/InputManagerInternal$ExternalDesktopStageTicket"));
+    if (!submissionClass.get() || !ticketClass.get() || env->ExceptionCheck()) return {};
+    const auto subField=[&](const char* name,const char* type)->jobject {
+        if (env->ExceptionCheck()) return nullptr;
+        const auto id=env->GetFieldID(submissionClass.get(),name,type);
+        return id && !env->ExceptionCheck() ? env->GetObjectField(submission,id):nullptr;
+    };
+    ScopedLocalRef<jobject> subFrame(env,subField("frame","Lcom/android/server/wm/ExternalDesktopNativeBridge$LayerFrame;"));
+    ScopedLocalRef<jobject> subTicket(env,subField("ticket","Lcom/android/server/input/InputManagerInternal$ExternalDesktopStageTicket;"));
+    ScopedLocalRef<jobject> subRoster(env,subField("roster","Lcom/android/server/wm/ExternalDesktopNativeBridge$LayerRoster;"));
+    const auto serialField=env->GetFieldID(submissionClass.get(),"serial","J");
+    if (!subFrame.get() || !subTicket.get() || !subRoster.get() || !serialField || env->ExceptionCheck() ||
+            !env->IsSameObject(subFrame.get(),frame) || env->GetLongField(submission,serialField)<=0 ||
+            !env->IsInstanceOf(subTicket.get(),ticketClass.get()) || env->ExceptionCheck()) return {};
+    ScopedLocalRef<jclass> rosterClass(env,env->GetObjectClass(subRoster.get()));
+    const auto packetField=rosterClass.get() ? env->GetFieldID(rosterClass.get(),"packet","Lcom/android/server/input/InputManagerInternal$ExternalDesktopStageRoster;"):nullptr;
+    if (!packetField || env->ExceptionCheck()) return {};
+    ScopedLocalRef<jobject> subPacket(env,env->GetObjectField(subRoster.get(),packetField));
+    if (!subPacket.get() || !env->IsSameObject(subPacket.get(),roster) || env->ExceptionCheck()) return {};
+    for (const auto& item:{std::pair{"incarnation",incarnation},std::pair{"epoch",epoch},std::pair{"generation",generation}}) {
+        const auto id=env->GetFieldID(ticketClass.get(),item.first,"J");
+        if (!id || env->ExceptionCheck() || env->GetLongField(subTicket.get(),id)!=item.second || env->ExceptionCheck()) return {};
+    }
+    const auto ownerField=env->GetFieldID(ticketClass.get(),"nativeOwner","Ljava/lang/Object;");
+    const auto frameField=env->GetFieldID(ticketClass.get(),"frame","Ljava/lang/Object;");
+    if (!ownerField || !frameField || env->ExceptionCheck()) return {};
+    ScopedLocalRef<jobject> ticketOwner(env,env->GetObjectField(subTicket.get(),ownerField));
+    ScopedLocalRef<jobject> ticketFrame(env,env->GetObjectField(subTicket.get(),frameField));
+    if (!ticketOwner.get() || !ticketFrame.get() || !env->IsSameObject(ticketOwner.get(),self) ||
+            !env->IsSameObject(ticketFrame.get(),frame) || env->ExceptionCheck()) return {};
+    for (const auto& item:{std::pair{"committed",true},std::pair{"reported",true},std::pair{"withdrawal",false}}) {
+        const auto id=env->GetFieldID(producerClass.get(),item.first,"Z");
+        if (!id || env->ExceptionCheck() || (env->GetBooleanField(producer.get(),id)==JNI_TRUE)!=item.second || env->ExceptionCheck()) return {};
+    }
+    const jlong serial=env->GetLongField(submission,serialField);
+    ScopedLocalRef<jobject> subDisplay(env,subField("display","Lcom/android/server/wm/ExternalDesktopNativeBridge$LayerDisplay;"));
+    ScopedLocalRef<jobject> currentSubmission(env,objectField(destinationDisplay.get(),"submission","Lcom/android/server/wm/ExternalDesktopNativeBridge$LayerSubmission;"));
+    ScopedLocalRef<jclass> displayClass(env,env->GetObjectClass(destinationDisplay.get()));
+    const auto displaySerial=displayClass.get() ? env->GetFieldID(displayClass.get(),"serial","J"):nullptr;
+    if (!subDisplay.get() || !currentSubmission.get() || !displaySerial || env->ExceptionCheck() ||
+            !env->IsSameObject(subDisplay.get(),destinationDisplay.get()) ||
+            !env->IsSameObject(currentSubmission.get(),submission) ||
+            env->GetLongField(destinationDisplay.get(),displaySerial)!=serial || env->ExceptionCheck()) return {};
+    for (const char* name:{"submitted","committed","inputReported"}) {
+        const auto id=env->GetFieldID(displayClass.get(),name,"Z");
+        if (!id || env->ExceptionCheck() || env->GetBooleanField(destinationDisplay.get(),id)!=JNI_TRUE || env->ExceptionCheck()) return {};
+    }
+    auto result=std::make_shared<ExternalDesktopTaskRootObservation>();
+    result->serial=serial;
+    result->roster=copied;
+    result->packet=im->stageObjectIdentity(env,value);result->producer=im->stageObjectIdentity(env,producer.get());
+    result->frame=im->stageObjectIdentity(env,frame);
+    result->submission=im->stageObjectIdentity(env,submission);result->task=im->stageObjectIdentity(env,task.get());
+    if (!result->packet || !result->producer || !result->frame || !result->submission || !result->task || env->ExceptionCheck()) return {};
+    const auto control=[&](jobject value)->sp<SurfaceControl> {
+        if (!value || env->ExceptionCheck()) return nullptr;
+        auto* sc=android_view_SurfaceControl_getNativeSurfaceControl(env,value);
+        return sc && !env->ExceptionCheck() ? sp<SurfaceControl>::fromExisting(sc):nullptr;
+    };
+    result->source=control(source.get());result->root=control(root.get());result->destinationParent=control(parent.get());
+    if (env->ExceptionCheck() || !result->source || !result->root || !result->destinationParent) return {};
+    std::array<jlong,4> ep{};std::array<jint,8> geo{};
+    env->GetLongArrayRegion(endpoints.get(),0,4,ep.data());
+    if (env->ExceptionCheck()) return {};
+    env->GetIntArrayRegion(geometry.get(),0,8,geo.data());
+    if (env->ExceptionCheck()) return {};
+    std::copy(ep.begin(),ep.end(),result->endpoints.begin());std::copy(geo.begin(),geo.end(),result->geometry.begin());
+    // Copy fidelity: all eight values must be the actual private producer Rects,
+    // not merely a bounded alternate rectangle beside a genuine root object.
+    ScopedLocalRef<jclass> rectClass(env,env->FindClass("android/graphics/Rect"));
+    if (!rectClass.get() || env->ExceptionCheck()) return {};
+    size_t coordinate=0;
+    for (const char* name:{"crop","target"}) {
+        ScopedLocalRef<jobject> rect(env,producerField(name,"Landroid/graphics/Rect;"));
+        if (!rect.get() || env->ExceptionCheck()) return {};
+        for (const char* edge:{"left","top","right","bottom"}) {
+            const auto id=env->GetFieldID(rectClass.get(),edge,"I");
+            if (!id || env->ExceptionCheck() || env->GetIntField(rect.get(),id)!=geo[coordinate++] || env->ExceptionCheck()) return {};
+        }
+    }
+
+    for (size_t i=0;i<2;++i) {
+        jobject lease=i==0 ? sourceLease.get():destinationLease.get();
+        ScopedLocalRef<jclass> leaseClass(env,env->GetObjectClass(lease));
+        const auto attachment=leaseClass.get() ? env->GetFieldID(leaseClass.get(),"incarnation","J"):nullptr;
+        const auto leaseUser=leaseClass.get() ? env->GetFieldID(leaseClass.get(),"user","I"):nullptr;
+        const auto leaseGeneration=leaseClass.get() ? env->GetFieldID(leaseClass.get(),"generation","J"):nullptr;
+        if (!attachment || !leaseUser || !leaseGeneration || env->ExceptionCheck() ||
+                env->GetLongField(lease,attachment)!=ep[i*2] || ep[i*2]!=ep[i*2+1] ||
+                env->GetIntField(lease,leaseUser)!=user || env->GetLongField(lease,leaseGeneration)!=generation || env->ExceptionCheck()) return {};
+    }
+    return result;
+}
+static std::optional<std::vector<ExternalDesktopStageSubmissionObservation>> copyExternalDesktopRenewalSubmissions(
+        JNIEnv* env,NativeInputManager* im,jobject self,jobject frame,jobject roster,
+        jlong incarnation,jlong epoch,jlong generation) {
+    ScopedLocalRef<jclass> frameClass(env,env->FindClass("com/android/server/wm/ExternalDesktopNativeBridge$LayerFrame"));
+    ScopedLocalRef<jclass> listClass(env,env->FindClass("java/util/List"));
+    if (!im || !frameClass.get() || !listClass.get() || env->ExceptionCheck() ||
+            !env->IsInstanceOf(frame,frameClass.get())) return {};
+    const auto field=[&](jobject object,const char* name,const char* type)->jobject {
+        if (!object || env->ExceptionCheck()) return nullptr;
+        ScopedLocalRef<jclass> cls(env,env->GetObjectClass(object));
+        const auto id=cls.get()?env->GetFieldID(cls.get(),name,type):nullptr;
+        return id && !env->ExceptionCheck()?env->GetObjectField(object,id):nullptr;
+    };
+    ScopedLocalRef<jobject> displays(env,field(frame,"boundDisplays","Ljava/util/List;"));
+    ScopedLocalRef<jobject> frameTicket(env,field(frame,"stageTicket","Lcom/android/server/input/InputManagerInternal$ExternalDesktopStageTicket;"));
+    const auto size=env->GetMethodID(listClass.get(),"size","()I"),get=env->GetMethodID(listClass.get(),"get","(I)Ljava/lang/Object;");
+    if (!displays.get() || !frameTicket.get() || !size || !get || env->ExceptionCheck()) return {};
+    const jint count=env->CallIntMethod(displays.get(),size);
+    if (env->ExceptionCheck() || count<1 || count>9) return {};
+    const auto frameIdentity=im->stageObjectIdentity(env,frame);
+    if (!frameIdentity || env->ExceptionCheck()) return {};
+    std::vector<ExternalDesktopStageSubmissionObservation> result;result.reserve(count);
+    std::set<int64_t> tokens;
+    for (jint i=0;i<count;++i) {
+        ScopedLocalRef<jobject> display(env,env->CallObjectMethod(displays.get(),get,i));
+        ScopedLocalRef<jobject> submission(env,field(display.get(),"submission","Lcom/android/server/wm/ExternalDesktopNativeBridge$LayerSubmission;"));
+        ScopedLocalRef<jobject> lease(env,field(display.get(),"lease","Lcom/android/server/wm/ExternalDesktopUiBridge$NativeLease;"));
+        ScopedLocalRef<jobject> capturedFrame(env,field(submission.get(),"frame","Lcom/android/server/wm/ExternalDesktopNativeBridge$LayerFrame;"));
+        ScopedLocalRef<jobject> capturedDisplay(env,field(submission.get(),"display","Lcom/android/server/wm/ExternalDesktopNativeBridge$LayerDisplay;"));
+        ScopedLocalRef<jobject> capturedRoster(env,field(submission.get(),"roster","Lcom/android/server/wm/ExternalDesktopNativeBridge$LayerRoster;"));
+        ScopedLocalRef<jobject> packet(env,field(capturedRoster.get(),"packet","Lcom/android/server/input/InputManagerInternal$ExternalDesktopStageRoster;"));
+        ScopedLocalRef<jobject> ticket(env,field(submission.get(),"ticket","Lcom/android/server/input/InputManagerInternal$ExternalDesktopStageTicket;"));
+        ScopedLocalRef<jobject> owner(env,field(ticket.get(),"nativeOwner","Ljava/lang/Object;"));
+        ScopedLocalRef<jobject> ticketFrame(env,field(ticket.get(),"frame","Ljava/lang/Object;"));
+        if (!display.get() || !submission.get() || !lease.get() || !capturedFrame.get() || !capturedDisplay.get() ||
+                !packet.get() || !ticket.get() || !owner.get() || !ticketFrame.get() || env->ExceptionCheck() ||
+                !env->IsSameObject(capturedFrame.get(),frame) || !env->IsSameObject(capturedDisplay.get(),display.get()) ||
+                !env->IsSameObject(packet.get(),roster) || !env->IsSameObject(owner.get(),self) ||
+                !env->IsSameObject(ticketFrame.get(),frame) || !env->IsSameObject(ticket.get(),frameTicket.get())) return {};
+        const auto readLong=[&](jobject object,const char* name)->std::optional<jlong> {
+            ScopedLocalRef<jclass> cls(env,env->GetObjectClass(object));
+            const auto id=cls.get()?env->GetFieldID(cls.get(),name,"J"):nullptr;
+            if (!id || env->ExceptionCheck()) return {};
+            const jlong value=env->GetLongField(object,id);return env->ExceptionCheck()?std::nullopt:std::optional<jlong>{value};
+        };
+        for (const auto& expected:{std::pair{"incarnation",incarnation},std::pair{"epoch",epoch},std::pair{"generation",generation}})
+            if (readLong(ticket.get(),expected.first)!=std::optional<jlong>{expected.second}) return {};
+        const auto token=readLong(lease.get(),"incarnation"),serial=readLong(submission.get(),"serial");
+        if (!token || *token<=0 || !serial || *serial<=0 ||
+                readLong(display.get(),"serial")!=serial || !tokens.insert(*token).second) return {};
+        ScopedLocalRef<jclass> displayClass(env,env->GetObjectClass(display.get()));
+        for (const char* name:{"submitted","committed","inputReported"}) {
+            const auto id=displayClass.get()?env->GetFieldID(displayClass.get(),name,"Z"):nullptr;
+            if (!id || env->ExceptionCheck() || env->GetBooleanField(display.get(),id)!=JNI_TRUE || env->ExceptionCheck()) return {};
+        }
+        const auto identity=im->stageObjectIdentity(env,submission.get());
+        if (!identity || env->ExceptionCheck()) return {};
+        result.push_back({frameIdentity,identity,*token,*serial,true,true});
+    }
+    return result; // actual ALL-display listeners, never Java boolean/serial arrays
+}
+#endif
+
+static jboolean nativeObserveExternalDesktopStageRootsImpl(JNIEnv* env,jobject self,
+        jobject owner,jobject expectedFrame,jobject frame,jobject roster,jobjectArray values,
+        jlong incarnation,jlong epoch,jlong generation,jint uid,jint user,jlong now,
+        jbyteArray signer,jlongArray topology,jlongArray expires,bool renewal) {
+#if defined(EXTERNAL_DESKTOP_EXPERIMENTAL_NATIVE_STAGE)
+    if (!exactExternalDesktopStageObjects(env,self,owner,expectedFrame,frame) || !values ||
+            incarnation<=0 || epoch<=0 || env->ExceptionCheck()) return false;
+    const jsize count=env->GetArrayLength(values);
+    if (count<0 || count>128*8 || env->ExceptionCheck()) return false;
+    NativeInputManager* im=getNativeInputManager(env,self);
+    auto raw=copyExternalDesktopStageRoster(env,self,frame,roster);
+    if (!im || !raw || env->ExceptionCheck()) return false;
+    auto copied=std::make_shared<const ExternalDesktopStageRoster>(std::move(*raw));
+    ScopedLocalRef<jclass> frameClass(env,env->FindClass("com/android/server/wm/ExternalDesktopNativeBridge$LayerFrame"));
+    ScopedLocalRef<jclass> listClass(env,env->FindClass("java/util/List"));
+    if (!frameClass.get() || !listClass.get() || env->ExceptionCheck() || !env->IsInstanceOf(frame,frameClass.get())) return false;
+    const auto field=env->GetFieldID(frameClass.get(),"presentations","Ljava/util/List;");
+    const auto size=env->GetMethodID(listClass.get(),"size","()I");
+    const auto get=env->GetMethodID(listClass.get(),"get","(I)Ljava/lang/Object;");
+    if (!field || !size || !get || env->ExceptionCheck()) return false;
+    ScopedLocalRef<jobject> expected(env,env->GetObjectField(frame,field));
+    if (!expected.get() || env->CallIntMethod(expected.get(),size)!=count || env->ExceptionCheck()) return false;
+    std::vector<std::shared_ptr<const ExternalDesktopTaskRootObservation>> roots;roots.reserve(count);
+    for (jsize i=0;i<count;++i) {
+        ScopedLocalRef<jobject> value(env,env->GetObjectArrayElement(values,i));
+        ScopedLocalRef<jobject> producer(env,env->CallObjectMethod(expected.get(),get,i));
+        if (!value.get() || !producer.get() || env->ExceptionCheck()) return false;
+        auto root=copyExternalDesktopStageRoot(env,im,self,frame,roster,value.get(),copied,incarnation,epoch,generation,user);
+        if (!root || root->producer!=im->stageObjectIdentity(env,producer.get()) || env->ExceptionCheck()) return false;
+        roots.push_back(std::move(root));
+    }
+    const ExternalDesktopStageEpochTicket ticket{static_cast<uint64_t>(incarnation),epoch,generation};
+    std::optional<std::vector<ExternalDesktopStageSubmissionObservation>> submissions;
+    if (renewal) {
+        submissions=copyExternalDesktopRenewalSubmissions(env,im,self,frame,roster,incarnation,epoch,generation);
+        if (!submissions) return false;
+    }
+    // Exact COMPLETE expected set/SC/Rect copies BEFORE dispatcher mLock/borrow.
+    return withExternalDesktopStageView(env,self,uid,user,generation,now,signer,topology,expires,
+        [&](InputDispatcherInterface& dispatcher,const ExternalDesktopStageLeaseView& view) {
+            return renewal?dispatcher.observeExternalDesktopStageRenewalBinding(view,ticket,copied,roots,*submissions):
+                    dispatcher.observeExternalDesktopStageRoots(view,ticket,roots,copied);
+        });
+#else
+    return false;
+#endif
+}
+
+static jboolean nativeObserveExternalDesktopStageRoots(JNIEnv* env,jobject self,jobject owner,jobject expectedFrame,
+        jobject frame,jobject roster,jobjectArray values,jlong incarnation,jlong epoch,jlong generation,
+        jint uid,jint user,jlong now,jbyteArray signer,jlongArray topology,jlongArray expires) {
+    return nativeObserveExternalDesktopStageRootsImpl(env,self,owner,expectedFrame,frame,roster,values,incarnation,epoch,generation,
+            uid,user,now,signer,topology,expires,false);
+}
+static jboolean nativeObserveExternalDesktopStageRenewalBinding(JNIEnv* env,jobject self,jobject owner,jobject expectedFrame,
+        jobject frame,jobject roster,jobjectArray values,jlong incarnation,jlong epoch,jlong generation,
+        jint uid,jint user,jlong now,jbyteArray signer,jlongArray topology,jlongArray expires) {
+    return nativeObserveExternalDesktopStageRootsImpl(env,self,owner,expectedFrame,frame,roster,values,incarnation,epoch,generation,
+            uid,user,now,signer,topology,expires,true);
+}
+
+static jboolean nativeRefreshExternalDesktopStageClaims(JNIEnv* env, jobject self,
+        jobject owner, jobject expectedFrame, jobject frame, jobject roster,
+        jlong incarnation, jlong epoch, jlong generation, jlong batch,
+        jint uid, jint user, jlong now, jbyteArray signer, jlongArray topology,
+        jlongArray expires) {
+#if defined(EXTERNAL_DESKTOP_EXPERIMENTAL_NATIVE_STAGE)
+    if (!exactExternalDesktopStageObjects(env, self, owner, expectedFrame, frame) ||
+            incarnation <= 0 || epoch <= 0 || batch <= 0 || env->ExceptionCheck()) return false;
+    auto copied = copyExternalDesktopStageRoster(env, self, frame, roster);
+    if (!copied || env->ExceptionCheck()) return false;
+    auto packet = std::make_shared<const ExternalDesktopStageRoster>(std::move(*copied));
+    const ExternalDesktopStageEpochTicket ticket{static_cast<uint64_t>(incarnation), epoch, generation};
+    return withExternalDesktopStageView(env, self, uid, user, generation, now, signer, topology, expires,
+            [&](InputDispatcherInterface& dispatcher, const ExternalDesktopStageLeaseView& view) {
+                return dispatcher.refreshExternalDesktopStageClaims(view, ticket, packet,
+                        static_cast<uint64_t>(batch));
+            });
+#else
+    return false;
+#endif
+}
+
+static jlongArray nativePrepareExternalDesktopStageIntent(JNIEnv* env,jobject self,
+        jobject owner,jobject expectedFrame,jobject frame,jlong incarnation,jlong epoch,
+        jlong generation,jlong atlasRevision,jlongArray actualArray,jlongArray desiredArray,
+        jlongArray originsArray,jlongArray seamsArray,jintArray rotationsArray,
+        jintArray observedRotationsArray,jint activeUser,jboolean enabled,jboolean locked,
+        jint uid,jint user,jlong now,jbyteArray signer,jlongArray topology,jlongArray expires) {
+#if defined(EXTERNAL_DESKTOP_EXPERIMENTAL_NATIVE_STAGE)
+    if (!exactExternalDesktopStageObjects(env,self,owner,expectedFrame,frame) || incarnation<=0 || epoch<=0 ||
+            !actualArray || !desiredArray || !originsArray || !seamsArray ||
+            !rotationsArray || !observedRotationsArray || atlasRevision<=0 ||
+            (enabled!=JNI_FALSE && enabled!=JNI_TRUE) || (locked!=JNI_FALSE && locked!=JNI_TRUE)) return nullptr;
+    const jsize currentSize=env->GetArrayLength(actualArray),desiredSize=env->GetArrayLength(desiredArray),
+        originSize=env->GetArrayLength(originsArray),seamSize=env->GetArrayLength(seamsArray),
+        rotationSize=env->GetArrayLength(rotationsArray),observedSize=env->GetArrayLength(observedRotationsArray);
+    if (env->ExceptionCheck() || currentSize<14 || currentSize>1622 || desiredSize<7 || desiredSize>5767 ||
+            originSize<3 || originSize>27 || originSize%3 || seamSize>5120 || seamSize%5 ||
+            rotationSize<1 || rotationSize>9 || observedSize!=rotationSize) return nullptr;
+    // Every primitive is copied BEFORE dispatcher mLock/the Rust lender.
+    // No reflected DTO fields, Java object/span or borrowed authority survives.
+    std::vector<int64_t> current(currentSize),desired(desiredSize),origins(originSize),seams(seamSize);
+    std::vector<jint> rotations(rotationSize),observedRotations(observedSize);
+    env->GetLongArrayRegion(actualArray,0,currentSize,current.data());if (env->ExceptionCheck()) return nullptr;
+    env->GetLongArrayRegion(desiredArray,0,desiredSize,desired.data());if (env->ExceptionCheck()) return nullptr;
+    env->GetLongArrayRegion(originsArray,0,originSize,origins.data());if (env->ExceptionCheck()) return nullptr;
+    if (seamSize) env->GetLongArrayRegion(seamsArray,0,seamSize,seams.data());
+    if (env->ExceptionCheck()) return nullptr;
+    env->GetIntArrayRegion(rotationsArray,0,rotationSize,rotations.data());if (env->ExceptionCheck()) return nullptr;
+    env->GetIntArrayRegion(observedRotationsArray,0,observedSize,observedRotations.data());if (env->ExceptionCheck()) return nullptr;
+    const int64_t count=current[3],tasks=current[4];
+    if (count<1 || count>9 || tasks<0 || tasks>128 ||
+            currentSize!=5+count*9+tasks*12 || rotationSize!=count || originSize!=count*3) return nullptr;
+    std::vector<WsOutput> outputs,observedOutputs;
+    std::vector<WsOrigin> ownedOrigins;std::vector<WsSeam> ownedSeams;
+    for (size_t i=0;i<static_cast<size_t>(count);++i) {
+        const int64_t token=current[5+i*9];
+        if (token<=0 || rotations[i]<0 || rotations[i]>3 || observedRotations[i]<0 || observedRotations[i]>3) return nullptr;
+        // Existing real WMS endpoint contract uses the actual lease incarnation
+        // as BOTH token/incarnation (same as observedRoot); no new counter.
+        outputs.push_back({token,static_cast<uint64_t>(token),static_cast<uint8_t>(rotations[i])});
+        observedOutputs.push_back({token,static_cast<uint64_t>(token),static_cast<uint8_t>(observedRotations[i])});
+        if (origins[3*i+1]<INT32_MIN || origins[3*i+1]>INT32_MAX ||
+                origins[3*i+2]<INT32_MIN || origins[3*i+2]>INT32_MAX) return nullptr;
+        ownedOrigins.push_back({origins[3*i],static_cast<int32_t>(origins[3*i+1]),static_cast<int32_t>(origins[3*i+2])});
+    }
+    for (size_t i=0;i<seams.size();i+=5) {
+        const auto from=std::find_if(outputs.begin(),outputs.end(),[&](auto o){return o.token==seams[i];});
+        const auto to=std::find_if(outputs.begin(),outputs.end(),[&](auto o){return o.token==seams[i+1];});
+        if (from==outputs.end() || to==outputs.end() || seams[i+2]<0 || seams[i+2]>3 ||
+                seams[i+3]<INT32_MIN || seams[i+3]>INT32_MAX || seams[i+4]<INT32_MIN || seams[i+4]>INT32_MAX) return nullptr;
+        ownedSeams.push_back({{from->token,from->incarnation},{to->token,to->incarnation},
+                static_cast<uint32_t>(seams[i+2]),static_cast<int32_t>(seams[i+3]),static_cast<int32_t>(seams[i+4])});
+    }
+    const ExternalDesktopStageEpochTicket ticket{static_cast<uint64_t>(incarnation),epoch,generation};
+    std::vector<WsPresentation> presentations;
+    const bool admitted=withExternalDesktopStageView(env,self,uid,user,generation,now,signer,topology,expires,
+        [&](InputDispatcherInterface& dispatcher,const ExternalDesktopStageLeaseView& view) {
+            static constexpr char package[]="android.externaldesktop.authenticated";
+            WsIntent intent{};intent.uid=view.expected_client_uid;intent.user=view.user;
+            intent.package_name={reinterpret_cast<const uint8_t*>(package),sizeof(package)-1};
+            std::copy(std::begin(view.signer),std::end(view.signer),intent.signer);
+            // The same sole-package/current-certificate WMS identity predicate
+            // as the existing lender rejects sharedUserId/multi-package UID.
+            intent.shared_uid=0;intent.active_user=activeUser;intent.enabled=enabled;intent.locked=locked;
+            intent.now=view.observed_at;intent.atlas_revision=atlasRevision;
+            intent.lease_generation=view.generation;intent.lease_uid=view.expected_client_uid;intent.lease_user=view.user;
+            intent.expires_at=*std::min_element(view.expires_by_display.data,
+                    view.expires_by_display.data+view.expires_by_display.len);
+            intent.environment_snapshot=view.topology_snapshot;intent.current={current.data(),current.size()};
+            intent.desired={desired.data(),desired.size()};intent.origins={ownedOrigins.data(),ownedOrigins.size()};
+            intent.seams={ownedSeams.data(),ownedSeams.size()};intent.outputs={outputs.data(),outputs.size()};
+            intent.observed_outputs={observedOutputs.data(),observedOutputs.size()};
+            return dispatcher.prepareExternalDesktopStageIntent(view,ticket,intent,presentations);
+        });
+    if (!admitted || presentations.size()>1024 ||
+            !exactExternalDesktopStageObjects(env,self,owner,expectedFrame,frame)) return nullptr;
+    std::vector<jlong> copied;copied.reserve(presentations.size()*13);
+    for (const auto& p:presentations) copied.insert(copied.end(),{p.task,p.owner_display,p.destination_display,
+        p.source_rect.left,p.source_rect.top,p.source_rect.right,p.source_rect.bottom,
+        p.destination_rect.left,p.destination_rect.top,p.destination_rect.right,p.destination_rect.bottom,p.input,p.z});
+    const auto result=env->NewLongArray(static_cast<jsize>(copied.size()));
+    if (!result) return nullptr;
+    if (!copied.empty()) env->SetLongArrayRegion(result,0,static_cast<jsize>(copied.size()),copied.data());
+    return env->ExceptionCheck()?nullptr:result; // copied values, never input readiness/APPLIED
+#else
+    return nullptr;
+#endif
+}
+
+template <typename Operation>
+static bool withExternalDesktopObservedStage(JNIEnv* env,jobject self,jobject owner,jobject expectedFrame,
+        jobject frame,jobject roster,jlong incarnation,jlong epoch,jlong generation,
+        jlongArray actualArray,jintArray rotationsArray,jint activeUser,jboolean enabled,jboolean locked,
+        jint uid,jint user,jlong now,jbyteArray signer,jlongArray topology,jlongArray expires,Operation&& operation) {
+#if defined(EXTERNAL_DESKTOP_EXPERIMENTAL_NATIVE_STAGE)
+    if (!exactExternalDesktopStageObjects(env,self,owner,expectedFrame,frame) || incarnation<=0 || epoch<=0 ||
+            !actualArray || !rotationsArray || (enabled!=JNI_FALSE && enabled!=JNI_TRUE) ||
+            (locked!=JNI_FALSE && locked!=JNI_TRUE)) return 0;
+    const jsize size=env->GetArrayLength(actualArray),count=env->GetArrayLength(rotationsArray);
+    if (env->ExceptionCheck() || size<14 || size>1622 || count<1 || count>9) return 0;
+    auto copied=copyExternalDesktopStageRoster(env,self,frame,roster);
+    if (!copied || env->ExceptionCheck()) return 0;
+    auto packet=std::make_shared<const ExternalDesktopStageRoster>(std::move(*copied));
+    std::vector<int64_t> actual(size);std::vector<jint> rotations(count);
+    env->GetLongArrayRegion(actualArray,0,size,actual.data());if (env->ExceptionCheck()) return 0;
+    env->GetIntArrayRegion(rotationsArray,0,count,rotations.data());if (env->ExceptionCheck()) return 0;
+    if (actual[3]!=count || actual[4]<0 || actual[4]>128 || size!=5+count*9+actual[4]*12) return 0;
+    std::vector<WsOutput> outputs;outputs.reserve(count);
+    for (jsize i=0;i<count;++i) {
+        if (actual[5+i*9]<=0 || rotations[i]<0 || rotations[i]>3) return 0;
+        outputs.push_back({actual[5+i*9],static_cast<uint64_t>(actual[5+i*9]),static_cast<uint8_t>(rotations[i])});
+    }
+    const ExternalDesktopStageEpochTicket ticket{static_cast<uint64_t>(incarnation),epoch,generation};
+    const bool accepted=withExternalDesktopStageView(env,self,uid,user,generation,now,signer,topology,expires,
+        [&](InputDispatcherInterface& dispatcher,const ExternalDesktopStageLeaseView& view) {
+            static constexpr char package[]="android.externaldesktop.authenticated";
+            WsLive observed{};observed.uid=view.expected_client_uid;observed.user=view.user;
+            observed.package_name={reinterpret_cast<const uint8_t*>(package),sizeof(package)-1};
+            std::copy(std::begin(view.signer),std::end(view.signer),observed.signer);
+            observed.active_user=activeUser;observed.enabled=enabled;observed.locked=locked;
+            observed.now=view.observed_at;observed.environment_snapshot=view.topology_snapshot;
+            observed.current={actual.data(),actual.size()};observed.outputs={outputs.data(),outputs.size()};
+            // NO StageKey/children/registry/prepared/applied scalar is accepted
+            // from Java. The actual owner builds them from its private state.
+            return operation(dispatcher,view,ticket,packet,observed);
+        });
+    return accepted && exactExternalDesktopStageObjects(env,self,owner,expectedFrame,frame);
+#else
+    return 0;
+#endif
+}
+
+static jint nativeProgressExternalDesktopStageEpoch(JNIEnv* env,jobject self,jobject owner,jobject expectedFrame,
+        jobject frame,jobject roster,jlong incarnation,jlong epoch,jlong generation,jlong batch,
+        jlongArray actualArray,jintArray rotationsArray,jint activeUser,jboolean enabled,jboolean locked,
+        jint uid,jint user,jlong now,jbyteArray signer,jlongArray topology,jlongArray expires) {
+#if defined(EXTERNAL_DESKTOP_EXPERIMENTAL_NATIVE_STAGE)
+    if (batch<=0) return 0;
+    int32_t status=0;
+    const bool accepted=withExternalDesktopObservedStage(env,self,owner,expectedFrame,frame,roster,incarnation,epoch,generation,
+            actualArray,rotationsArray,activeUser,enabled,locked,uid,user,now,signer,topology,expires,
+            [&](InputDispatcherInterface& dispatcher,const ExternalDesktopStageLeaseView& view,ExternalDesktopStageEpochTicket ticket,
+                    const std::shared_ptr<const ExternalDesktopStageRoster>& packet,const WsLive& observed) {
+                status=dispatcher.progressExternalDesktopStageEpoch(view,ticket,packet,static_cast<uint64_t>(batch),observed);
+                return status==1 || status==2;
+            });
+    return accepted?status:0;
+#else
+    return 0;
+#endif
+}
+
+static jlongArray nativeRenewExternalDesktopStageIntent(JNIEnv* env,jobject self,jobject owner,jobject expectedFrame,
+        jobject frame,jobject roster,jlong incarnation,jlong epoch,jlong generation,
+        jlongArray actualArray,jintArray rotationsArray,jint activeUser,jboolean enabled,jboolean locked,
+        jint uid,jint user,jlong now,jbyteArray signer,jlongArray topology,jlongArray expires) {
+#if defined(EXTERNAL_DESKTOP_EXPERIMENTAL_NATIVE_STAGE)
+    NativeInputManager* im=getNativeInputManager(env,self);
+    if (!im || env->ExceptionCheck()) return nullptr;
+    const auto result=env->NewLongArray(2); // allocate BEFORE mutating the real Context
+    if (!result || env->ExceptionCheck()) return nullptr;
+    ExternalDesktopStageEpochTicket next{};
+    const bool accepted=withExternalDesktopObservedStage(env,self,owner,expectedFrame,frame,roster,incarnation,epoch,generation,
+            actualArray,rotationsArray,activeUser,enabled,locked,uid,user,now,signer,topology,expires,
+            [&](InputDispatcherInterface& dispatcher,const ExternalDesktopStageLeaseView& view,ExternalDesktopStageEpochTicket ticket,
+                    const std::shared_ptr<const ExternalDesktopStageRoster>& packet,const WsLive& observed) {
+                return dispatcher.renewExternalDesktopStageIntent(view,ticket,packet,observed,&next);
+            });
+    if (accepted && next.owner==uint64_t(incarnation) && next.epoch>epoch && next.generation==generation) {
+        const jlong words[]={static_cast<jlong>(next.owner),next.epoch};
+        env->SetLongArrayRegion(result,0,2,words);
+        if (!env->ExceptionCheck()) return result;
+    }
+    // A failed JNI/object postcheck cannot leave an accepted renewal usable.
+    // Close the EXACT actually returned native frame, not a guessed successor.
+    if (next.owner && next.epoch>0) {
+        im->getInputManager()->getDispatcher().closeExternalDesktopStageSubmission(next);
+    }
+    return nullptr;
+#else
+    return nullptr;
+#endif
+}
+
+static jboolean nativeBeginExternalDesktopStageSubmission(JNIEnv* env, jobject self,
+        jobject owner, jobject expectedFrame, jobject frame, jlong incarnation, jlong epoch,
+        jlong generation, jlong token, jlong serial, jint uid, jint user, jlong now,
+        jbyteArray signer, jlongArray topology, jlongArray expires) {
+#if defined(EXTERNAL_DESKTOP_EXPERIMENTAL_NATIVE_STAGE)
+    if (!exactExternalDesktopStageObjects(env, self, owner, expectedFrame, frame) || incarnation <= 0) return false;
+    const ExternalDesktopStageEpochTicket ticket{static_cast<uint64_t>(incarnation), epoch, generation};
+    return withExternalDesktopStageView(env, self, uid, user, generation, now, signer, topology, expires,
+            [&](InputDispatcherInterface& dispatcher, const ExternalDesktopStageLeaseView& view) {
+                return dispatcher.beginExternalDesktopStageSubmission(view, ticket, token, serial);
+            });
+#else
+    return false;
+#endif
+}
+
+static jboolean nativeNoteExternalDesktopStageSubmission(JNIEnv* env, jobject self,
+        jobject owner, jobject expectedFrame, jobject frame, jlong incarnation, jlong epoch,
+        jlong generation, jlong token, jlong serial, jint uid, jint user, jlong now,
+        jbyteArray signer, jlongArray topology, jlongArray expires, jboolean input) {
+#if defined(EXTERNAL_DESKTOP_EXPERIMENTAL_NATIVE_STAGE)
+    if (!exactExternalDesktopStageObjects(env, self, owner, expectedFrame, frame) || incarnation <= 0 ||
+        (input != JNI_TRUE && input != JNI_FALSE)) return false;
+    const ExternalDesktopStageEpochTicket ticket{static_cast<uint64_t>(incarnation), epoch, generation};
+    return withExternalDesktopStageView(env, self, uid, user, generation, now, signer, topology, expires,
+            [&](InputDispatcherInterface& dispatcher, const ExternalDesktopStageLeaseView& view) {
+                return dispatcher.noteExternalDesktopStageSubmission(view, ticket, token, serial, input == JNI_TRUE);
+            });
+#else
+    return false;
+#endif
+}
+
+static jboolean nativeCloseExternalDesktopStageSubmission(JNIEnv* env, jobject self,
+        jobject owner, jobject expectedFrame, jobject frame, jlong incarnation, jlong epoch,
+        jlong generation) {
+#if defined(EXTERNAL_DESKTOP_EXPERIMENTAL_NATIVE_STAGE)
+    if (!exactExternalDesktopStageObjects(env, self, owner, expectedFrame, frame) || incarnation <= 0) return false;
+    NativeInputManager* im = getNativeInputManager(env, self);
+    if (!im || env->ExceptionCheck()) return false;
+    const ExternalDesktopStageEpochTicket ticket{static_cast<uint64_t>(incarnation), epoch, generation};
+    // Deliberately no authority/view parsing: terminal loss must close bookkeeping.
+    return im->getInputManager()->getDispatcher().closeExternalDesktopStageSubmission(ticket);
+#else
+    return false;
+#endif
+}
+
+static jboolean nativeInvalidateExternalDesktopStageSubmission(JNIEnv* env, jobject self,
+        jobject owner, jobject expectedFrame, jobject frame, jlong incarnation, jlong epoch,
+        jlong generation, jlong token, jlong serial) {
+#if defined(EXTERNAL_DESKTOP_EXPERIMENTAL_NATIVE_STAGE)
+    if (!exactExternalDesktopStageObjects(env, self, owner, expectedFrame, frame) || incarnation <= 0) return false;
+    NativeInputManager* im = getNativeInputManager(env, self);
+    if (!im || env->ExceptionCheck()) return false;
+    const ExternalDesktopStageEpochTicket ticket{static_cast<uint64_t>(incarnation), epoch, generation};
+    return im->getInputManager()->getDispatcher().invalidateExternalDesktopStageSubmission(ticket, token, serial);
+#else
+    return false;
+#endif
 }
 
 static jint nativeGetScanCodeState(JNIEnv* env, jobject nativeImplObj, jint deviceId,
@@ -3655,6 +4673,20 @@ static const JNINativeMethod gInputManagerMethods[] = {
          (void*)nativeSetDisplayViewports},
         {"setDisplayTopology", "(Landroid/hardware/display/DisplayTopologyGraph;)V",
          (void*)nativeSetDisplayTopology},
+        {"lendExternalDesktopStageAuthority", "(IIJJ[B[J[J)Z", (void*)nativeLendExternalDesktopStageAuthority},
+        {"collectExternalDesktopRetiredClaims", "()Z", (void*)nativeCollectExternalDesktopRetiredClaims},
+        {"reserveExternalDesktopStageSubmission", "(Ljava/lang/Object;Ljava/lang/Object;IIJJ[B[J[J)[J", (void*)nativeReserveExternalDesktopStageSubmission},
+        {"observeExternalDesktopStageRoster", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Lcom/android/server/input/InputManagerInternal$ExternalDesktopStageRoster;JJJJJIIJ[B[J[JI)Z", (void*)nativeObserveExternalDesktopStageRoster},
+        {"observeExternalDesktopStageRoots", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Lcom/android/server/input/InputManagerInternal$ExternalDesktopStageRoster;[Lcom/android/server/input/InputManagerInternal$ExternalDesktopStageRoot;JJJIIJ[B[J[J)Z", (void*)nativeObserveExternalDesktopStageRoots},
+        {"refreshExternalDesktopStageClaims", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Lcom/android/server/input/InputManagerInternal$ExternalDesktopStageRoster;JJJJIIJ[B[J[J)Z", (void*)nativeRefreshExternalDesktopStageClaims},
+        {"prepareExternalDesktopStageIntent", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;JJJJ[J[J[J[J[I[IIZZIIJ[B[J[J)[J", (void*)nativePrepareExternalDesktopStageIntent},
+        {"progressExternalDesktopStageEpoch", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Lcom/android/server/input/InputManagerInternal$ExternalDesktopStageRoster;JJJJ[J[IIZZIIJ[B[J[J)I", (void*)nativeProgressExternalDesktopStageEpoch},
+        {"renewExternalDesktopStageIntent", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Lcom/android/server/input/InputManagerInternal$ExternalDesktopStageRoster;JJJ[J[IIZZIIJ[B[J[J)[J", (void*)nativeRenewExternalDesktopStageIntent},
+        {"observeExternalDesktopStageRenewalBinding", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Lcom/android/server/input/InputManagerInternal$ExternalDesktopStageRoster;[Lcom/android/server/input/InputManagerInternal$ExternalDesktopStageRoot;JJJIIJ[B[J[J)Z", (void*)nativeObserveExternalDesktopStageRenewalBinding},
+        {"beginExternalDesktopStageSubmission", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;JJJJJIIJ[B[J[J)Z", (void*)nativeBeginExternalDesktopStageSubmission},
+        {"noteExternalDesktopStageSubmission", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;JJJJJIIJ[B[J[JZ)Z", (void*)nativeNoteExternalDesktopStageSubmission},
+        {"closeExternalDesktopStageSubmission", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;JJJ)Z", (void*)nativeCloseExternalDesktopStageSubmission},
+        {"invalidateExternalDesktopStageSubmission", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;JJJJJ)Z", (void*)nativeInvalidateExternalDesktopStageSubmission},
         {"getScanCodeState", "(III)I", (void*)nativeGetScanCodeState},
         {"getKeyCodeState", "(III)I", (void*)nativeGetKeyCodeState},
         {"getSwitchState", "(III)I", (void*)nativeGetSwitchState},
@@ -3818,6 +4850,18 @@ int register_android_server_InputManager(JNIEnv* env) {
     gNativeInputManagerServiceImpl.mPtr =
             env->GetFieldID(gNativeInputManagerServiceImpl.clazz, "mPtr", "J");
 
+#if defined(EXTERNAL_DESKTOP_EXPERIMENTAL_NATIVE_STAGE)
+    // Process-lifetime platform class/method pin, like the existing JNI tables.
+    // No app class, object identity or authority is retained by this table.
+    jclass systemClass;
+    FIND_CLASS(systemClass, "java/lang/System");
+    gExternalDesktopIdentityClassInfo.clazz = static_cast<jclass>(env->NewGlobalRef(systemClass));
+    env->DeleteLocalRef(systemClass);
+    LOG_FATAL_IF(!gExternalDesktopIdentityClassInfo.clazz, "Unable to retain java/lang/System");
+    GET_STATIC_METHOD_ID(gExternalDesktopIdentityClassInfo.identityHashCode, gExternalDesktopIdentityClassInfo.clazz,
+                        "identityHashCode", "(Ljava/lang/Object;)I");
+#endif
+
     // Callbacks
 
     jclass clazz;
@@ -3841,6 +4885,10 @@ int register_android_server_InputManager(JNIEnv* env) {
 
     GET_METHOD_ID(gServiceClassInfo.notifyInputChannelBroken, clazz,
             "notifyInputChannelBroken", "(Landroid/os/IBinder;)V");
+    GET_METHOD_ID(gServiceClassInfo.notifyExternalDesktopStageBatchObserved, clazz,
+            "notifyExternalDesktopStageBatchObserved", "(JJJJ)V");
+    GET_METHOD_ID(gServiceClassInfo.notifyExternalDesktopRetirementWork, clazz,
+            "notifyExternalDesktopRetirementWork", "()V");
 
     GET_METHOD_ID(gServiceClassInfo.notifyFocusChanged, clazz,
             "notifyFocusChanged", "(Landroid/os/IBinder;Landroid/os/IBinder;)V");

@@ -3846,6 +3846,10 @@ class DesktopTasksController(
             logV("skipping handleRequest reason=triggerTask is null")
             return null
         }
+        if (!com.android.wm.shell.externaldesktop.ExternalDesktopNativeUi.allowStockPolicy(triggerTask.displayId)) {
+            logV("skipping stock desktop policy: native ExternalDesktop attachment")
+            return null
+        }
         val windowingLayerChange = request.windowingLayerChange
         val recentsAnimationRunning =
             RecentsTransitionStateListener.isAnimating(recentsTransitionState)
@@ -6777,6 +6781,7 @@ class DesktopTasksController(
 
     /** Called when a task's info changes. */
     fun onTaskInfoChanged(taskInfo: RunningTaskInfo) {
+        if (!com.android.wm.shell.externaldesktop.ExternalDesktopNativeUi.allowStockPolicy(taskInfo.displayId)) return
         val repository = userRepositories.getProfile(taskInfo.userId)
         val inImmersive = repository.isTaskInFullImmersiveState(taskInfo.taskId)
         val requestingImmersive = taskInfo.requestingImmersive
@@ -7047,6 +7052,42 @@ class DesktopTasksController(
             executeRemoteCallWithTaskPermission(controller, "moveTaskToExternalDisplay") { c ->
                 c.moveToNextDisplay(taskId, enterReason = transitionSource.getEnterReason())
             }
+        }
+
+        override fun canSendTaskToExternalDesktop(
+            taskId: Int,
+            userId: Int,
+            lastActiveTime: Long,
+            baseActivity: ComponentName?,
+            taskToken: IBinder?,
+        ): Boolean {
+            val caller = Binder.getCallingUid()
+            var allowed = false
+            executeRemoteCallWithTaskPermission(controller, "canSendTaskToExternalDesktop", { _ ->
+                val externaldesktop = com.android.wm.shell.externaldesktop.ExternalDesktopController.instance
+                allowed = externaldesktop != null && externaldesktop.trustedRecentsCaller(caller) &&
+                    externaldesktop.canTransferFromRecents(taskId, userId, lastActiveTime, baseActivity,
+                        taskToken)
+            }, true /* blocking */)
+            return allowed
+        }
+
+        override fun sendTaskToExternalDesktop(
+            taskId: Int,
+            userId: Int,
+            lastActiveTime: Long,
+            baseActivity: ComponentName?,
+            taskToken: IBinder?,
+        ): Boolean {
+            val caller = Binder.getCallingUid()
+            var moved = false
+            executeRemoteCallWithTaskPermission(controller, "sendTaskToExternalDesktop", { _ ->
+                val externaldesktop = com.android.wm.shell.externaldesktop.ExternalDesktopController.instance
+                moved = externaldesktop != null && externaldesktop.trustedRecentsCaller(caller) &&
+                    externaldesktop.transferFromRecents(taskId, userId, lastActiveTime, baseActivity,
+                        taskToken)
+            }, true /* blocking */)
+            return moved
         }
 
         override fun startLaunchIntentTransition(

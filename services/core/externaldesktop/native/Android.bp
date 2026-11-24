@@ -1,0 +1,86 @@
+package { default_applicable_licenses: ["external_desktop_license"] }
+
+// Private native build option, not an SDK capability.
+// Native and Rust modules use the SAME gate; no default stub/backend fallback.
+soong_config_module_type {
+    name: "external_desktop_native_stage_rust_defaults_type",
+    module_type: "rust_defaults",
+    config_namespace: "external_desktop_native_stage",
+    bool_variables: ["enabled"],
+    properties: ["features"],
+}
+external_desktop_native_stage_rust_defaults_type {
+    name: "external_desktop_native_stage_rust_defaults",
+    soong_config_variables: {
+        enabled: { features: ["experimental-presentations"] },
+    },
+}
+soong_config_module_type {
+    name: "external_desktop_native_stage_cc_defaults_type",
+    module_type: "cc_defaults",
+    config_namespace: "external_desktop_native_stage",
+    bool_variables: ["enabled"],
+    properties: ["target.android.cflags", "target.android.shared_libs",
+                 "target.android.header_libs"],
+}
+external_desktop_native_stage_cc_defaults_type {
+    name: "external_desktop_native_stage_consumer_defaults",
+    soong_config_variables: {
+        enabled: {
+            target: {
+                android: {
+                    cflags: ["-DEXTERNAL_DESKTOP_EXPERIMENTAL_NATIVE_STAGE"],
+                    shared_libs: ["libexternal_desktop_input_jni"],
+                    header_libs: ["external_desktop_native_stage_headers"],
+                },
+            },
+        },
+    },
+}
+rust_library_rlib {
+    name: "libexternal_desktop_broker_core",
+    defaults: ["external_desktop_native_stage_rust_defaults"],
+    crate_name: "external_desktop_broker_core",
+    features: select(soong_config_variable("external_desktop", "shortcut_profile"), {
+        "emulator": [],
+        default: ["pixel10-shortcuts"],
+    }),
+    srcs: ["broker-rust/src/lib.rs"],
+    edition: "2021",
+    no_stdlibs: true,
+    stdlibs: ["libcompiler_builtins.rust_sysroot", "libcore.rust_sysroot"],
+}
+rust_ffi_shared {
+    name: "libexternal_desktop_broker_jni",
+    crate_name: "external_desktop_broker_jni",
+    srcs: ["broker-jni/src/lib.rs"],
+    edition: "2021",
+    rustlibs: ["libjni", "libexternal_desktop_broker_core", "libexternal_desktop_native_stage"],
+    compile_multilib: "first",
+    system_ext_specific: true,
+}
+rust_ffi_shared {
+    name: "libexternal_desktop_input_jni",
+    defaults: ["external_desktop_native_stage_rust_defaults"],
+    crate_name: "external_desktop_input_jni",
+    srcs: ["input-jni/src/lib.rs"],
+    edition: "2021",
+    rustlibs: ["libjni", "libexternal_desktop_broker_core", "libexternal_desktop_native_stage"],
+    compile_multilib: "first",
+}
+// Empty/default-off unless an explicitly reviewed experimental source profile
+// opts all three core/shared/input modules into experimental-presentations.
+// This declaration does not select a product or change the shipping features.
+rust_library_rlib {
+    name: "libexternal_desktop_native_stage",
+    defaults: ["external_desktop_native_stage_rust_defaults"],
+    crate_name: "external_desktop_native_stage",
+    srcs: ["native-stage/src/lib.rs"],
+    edition: "2021",
+    features: [],
+    rustlibs: ["libexternal_desktop_broker_core"],
+}
+cc_library_headers {
+    name: "external_desktop_native_stage_headers",
+    export_include_dirs: ["native-stage/include"],
+}

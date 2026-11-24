@@ -2866,6 +2866,7 @@ final class ActivityRecord extends WindowToken {
      * activity.
      */
     void reparent(TaskFragment newTaskFrag, int position, String reason) {
+        ExternalDesktopNativeWallpaperRoutes.enforceReparent(this, newTaskFrag);
         if (getParent() == null) {
             Slog.w(TAG, "reparent: Attempted to reparent non-existing app token: " + token);
             return;
@@ -3571,6 +3572,7 @@ final class ActivityRecord extends WindowToken {
                 resultTo.addResultLocked(this, resultWho, requestCode, resultCode, resultData,
                         callerToken);
             }
+            ExternalDesktopNativeBridge.beforePermissionResultReleased(this);
             resultTo = null;
         } else if (DEBUG_RESULTS) {
             Slog.v(TAG_RESULTS, "No result destination from " + this);

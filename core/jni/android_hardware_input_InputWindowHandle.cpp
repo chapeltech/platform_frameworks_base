@@ -16,6 +16,8 @@
 
 #define LOG_TAG "InputWindowHandle"
 
+#include <memory>
+
 #include "android_hardware_input_InputWindowHandle.h"
 
 #include <android/graphics/matrix.h>
@@ -42,6 +44,16 @@ namespace android {
 using gui::TouchOcclusionMode;
 using gui::WindowInfo;
 
+static bool isBoundedPreViewportRect(const ARect& rect) {
+    constexpr int32_t limit = WindowInfo::kMaxStagedAtlasCoordinate;
+    const int64_t width = int64_t{rect.right} - rect.left;
+    const int64_t height = int64_t{rect.bottom} - rect.top;
+    return rect.left >= -limit && rect.left <= limit && rect.top >= -limit &&
+            rect.top <= limit && rect.right >= -limit && rect.right <= limit &&
+            rect.bottom >= -limit && rect.bottom <= limit && width > 0 && width <= limit &&
+            height > 0 && height <= limit;
+}
+
 struct WeakRefHandleField {
     jfieldID ctrl;
     jmethodID get;
@@ -63,6 +75,7 @@ static struct {
     jfieldID surfaceInset;
     jfieldID scaleFactor;
     jfieldID touchableRegion;
+    jfieldID preViewportTouchableRegion;
     jfieldID touchOcclusionMode;
     jfieldID layerId;
     jfieldID ownerPid;
@@ -104,6 +117,11 @@ sp<gui::WindowInfoHandle> android_view_InputWindowHandle_getHandle(JNIEnv* env, 
     gui::WindowInfo* windowInfo = handle->editInfo();
 
     windowInfo->touchableRegion.clear();
+    // Java never supplies SF-derived lineage or a stage authority tag. A
+    // refreshed cached native handle must not retain any old candidate either.
+    windowInfo->cloneLineage.reset();
+    windowInfo->stageTag.reset();
+    windowInfo->preViewportTouchableRegion.reset();
 
     jobject tokenObj = env->GetObjectField(obj, gInputWindowHandleClassInfo.token);
     if (tokenObj) {
@@ -133,6 +151,32 @@ sp<gui::WindowInfoHandle> android_view_InputWindowHandle_getHandle(JNIEnv* env, 
             windowInfo->addTouchableRegion(Rect(rect.left, rect.top, rect.right, rect.bottom));
         }
         env->DeleteLocalRef(regionObj);
+    }
+
+    ScopedLocalRef<jobject> preViewportRegionObj(env,
+            env->GetObjectField(obj, gInputWindowHandleClassInfo.preViewportTouchableRegion));
+    if (preViewportRegionObj.get()) {
+        Region candidate;
+        size_t count = 0;
+        graphics::RegionIterator it(env, preViewportRegionObj.get());
+        bool bounded = it.isValid() && !env->ExceptionCheck();
+        for (; bounded && !it.isDone(); it.next()) {
+            if (++count > WindowInfo::kMaxPreViewportRegionRects) {
+                bounded = false;
+                break;
+            }
+            const ARect rect = it.getRect();
+            if (!isBoundedPreViewportRect(rect)) {
+                bounded = false;
+                break;
+            }
+            candidate.orSelf(Rect(rect.left, rect.top, rect.right, rect.bottom));
+        }
+        // An unavailable/over-complex candidate cannot authorize staging. The
+        // ordinary touchable region and every stock security flag stay intact.
+        if (bounded && !env->ExceptionCheck()) {
+            windowInfo->preViewportTouchableRegion = std::move(candidate);
+        }
     }
 
     const auto flags = ftl::Flags<WindowInfo::Flag>(
@@ -269,6 +313,20 @@ jobject android_view_InputWindowHandle_fromWindowInfo(JNIEnv* env,
     env->SetObjectField(inputWindowHandle, gInputWindowHandleClassInfo.touchableRegion,
                         regionObj.get());
 
+    if (windowInfo.preViewportTouchableRegion) {
+        auto candidate = std::make_unique<SkRegion>();
+        for (const auto& rect : *windowInfo.preViewportTouchableRegion) {
+            candidate->op({rect.left, rect.top, rect.right, rect.bottom}, SkRegion::kUnion_Op);
+        }
+        ScopedLocalRef<jobject> candidateObj(env,
+                env->NewObject(gRegionClassInfo.clazz, gRegionClassInfo.ctor,
+                               reinterpret_cast<jlong>(candidate.get())));
+        if (!candidateObj.get()) return nullptr; // Preserve a pending allocation exception.
+        candidate.release(); // Region(long) now owns this independent native value.
+        env->SetObjectField(inputWindowHandle, gInputWindowHandleClassInfo.preViewportTouchableRegion,
+                            candidateObj.get());
+    }
+
     env->SetIntField(inputWindowHandle, gInputWindowHandleClassInfo.touchOcclusionMode,
                      static_cast<int32_t>(windowInfo.touchOcclusionMode));
     env->SetIntField(inputWindowHandle, gInputWindowHandleClassInfo.layerId, windowInfo.id);
@@ -379,6 +437,9 @@ int register_android_view_InputWindowHandle(JNIEnv* env) {
 
     GET_FIELD_ID(gInputWindowHandleClassInfo.touchableRegion, clazz,
             "touchableRegion", "Landroid/graphics/Region;");
+
+    GET_FIELD_ID(gInputWindowHandleClassInfo.preViewportTouchableRegion, clazz,
+            "preViewportTouchableRegion", "Landroid/graphics/Region;");
 
     GET_FIELD_ID(gInputWindowHandleClassInfo.touchOcclusionMode, clazz, "touchOcclusionMode", "I");
 

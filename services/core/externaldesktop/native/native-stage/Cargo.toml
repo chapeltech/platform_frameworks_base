@@ -1,0 +1,20 @@
+[package]
+name = "external-desktop-native-stage"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+license = "LGPL-2.1-or-later"
+
+[features]
+default = []
+experimental-presentations = ["external-desktop-broker-core/experimental-presentations"]
+
+[dependencies]
+external-desktop-broker-core = { path = "../broker-rust" }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = "deny"

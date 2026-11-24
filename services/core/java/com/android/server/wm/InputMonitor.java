@@ -334,6 +334,7 @@ final class InputMonitor {
             w.getSurfaceTouchableRegion(mTmpRegion, w.mAttrs);
             inputWindowHandle.setTouchableRegion(mTmpRegion);
         }
+        ExternalDesktopNativeBridge.configureInput(mService, w, inputWindowHandle);
     }
 
     void setUpdateInputWindowsNeededLw() {
@@ -697,6 +698,7 @@ final class InputMonitor {
     // We need to check if any new field of InputWindowHandle could impact the result.
     @VisibleForTesting
     static void populateOverlayInputInfo(InputWindowHandleWrapper inputWindowHandle) {
+        inputWindowHandle.setPreViewportTouchableRegion(null);
         inputWindowHandle.setDispatchingTimeoutMillis(0); // It should never receive input.
         inputWindowHandle.setFocusable(false);
         // The input window handle without input channel must not have a token.

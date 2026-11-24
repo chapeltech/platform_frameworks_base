@@ -1,0 +1,7 @@
+package { default_applicable_licenses: ["external_desktop_license"] }
+
+filegroup {
+    name: "external-desktop-systemui-components",
+    srcs: ["components/*.kt"],
+    visibility: ["//frameworks/base/packages/SystemUI"],
+}

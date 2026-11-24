@@ -42,6 +42,7 @@ import android.os.RemoteException;
 import android.util.SparseBooleanArray;
 import android.view.InputChannel;
 import android.view.KeyEvent;
+import android.view.SurfaceControl;
 import android.view.inputmethod.InputMethodInfo;
 import android.view.inputmethod.InputMethodSubtype;
 
@@ -52,6 +53,7 @@ import org.xmlpull.v1.XmlPullParserException;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
+import java.util.IdentityHashMap;
 
 /**
  * Input manager local system service interface.
@@ -59,6 +61,241 @@ import java.util.Map;
  * @hide Only for use within the system server.
  */
 public abstract class InputManagerInternal {
+
+    /** PRIVATE immutable same-process ticket. Not Parcelable/Serializable or a
+     * Binder capability. A scalar/SF tag can NEVER reconstruct this identity.
+     * Owner is the exact final NativeImpl; frame is the exact WMS LayerFrame.
+     * Numeric epochs have no cross-process/boot persistence guarantee. */
+    public static final class ExternalDesktopStageTicket {
+        final Object nativeOwner;
+        final Object frame;
+        final long incarnation;
+        final long epoch;
+        final long generation;
+        ExternalDesktopStageTicket(Object nativeOwner, Object frame, long incarnation,
+                long epoch, long generation) {
+            this.nativeOwner = nativeOwner;
+            this.frame = frame;
+            this.incarnation = incarnation;
+            this.epoch = epoch;
+            this.generation = generation;
+        }
+        public long getEpoch() { return epoch; } // Bookkeeping, NOT stage authority.
+    }
+
+    /** PRIVATE same-process owning observations, never Parcelable or authority.
+     * Arrays are cloned; actual Task/Activity/WindowState objects remain strong
+     * references. No numeric Task/window ID or shared channel substitutes for
+     * their identities. Absence/replacement is NOT object/stream retirement. */
+    public static final class ExternalDesktopStageRoster {
+        private final Object frame;
+        private final Object[] tasks, activities, windows, parents;
+        private final SurfaceControl[] taskSurfaces, surfaces;
+        private final IBinder[] channels, clients;
+        private final long[] displays, taskTokens;
+        private final int[] uids, offsets, facts;
+        // facts: layerId, type, baseType, flags, privateFlags, observed state
+        // state: secure=1, hasSurface=2, visible=4, drawn=8, shown=16, touch=32.
+        public ExternalDesktopStageRoster(Object frame, Object[] tasks, SurfaceControl[] taskSurfaces,
+                long[] displays, int[] uids, int[] offsets, Object[] activities,
+                Object[] windows, Object[] parents, SurfaceControl[] surfaces,
+                IBinder[] channels, IBinder[] clients, int[] facts) {
+            // Old observation-only callers have NO Task identity token. Zero
+            // stays explicitly unbound and cannot enter the lifetime issuer.
+            this(frame, tasks, taskSurfaces, displays,
+                    unboundTaskTokens(tasks), uids, offsets,
+                    activities, windows, parents, surfaces, channels, clients, facts);
+        }
+        private static long[] unboundTaskTokens(Object[] tasks) {
+            if (tasks == null || tasks.length > 128) throw new IllegalArgumentException("bounded Tasks");
+            return new long[tasks.length];
+        }
+        public ExternalDesktopStageRoster(Object frame, Object[] tasks, SurfaceControl[] taskSurfaces,
+                long[] displays, long[] taskTokens, int[] uids, int[] offsets, Object[] activities,
+                Object[] windows, Object[] parents, SurfaceControl[] surfaces,
+                IBinder[] channels, IBinder[] clients, int[] facts) {
+            if (frame == null || tasks == null || taskSurfaces == null || displays == null ||
+                    taskTokens == null || uids == null || offsets == null || activities == null || windows == null ||
+                    parents == null || surfaces == null || channels == null || clients == null ||
+                    facts == null || tasks.length > 128 || windows.length > 8192) {
+                throw new IllegalArgumentException("bounded whole-frame roster");
+            }
+            // Cheap complete shape limits BEFORE any array clone/identity walk.
+            // A small tasks/windows column must not admit an unbounded sibling.
+            if (taskSurfaces.length != tasks.length || displays.length != tasks.length || taskTokens.length != tasks.length ||
+                    uids.length != tasks.length || offsets.length != tasks.length + 1 ||
+                    activities.length != windows.length || parents.length != windows.length ||
+                    surfaces.length != windows.length || channels.length != windows.length ||
+                    clients.length != windows.length || facts.length != windows.length * 6) {
+                throw new IllegalArgumentException("bounded roster column shapes");
+            }
+            this.frame = frame; this.tasks = tasks.clone(); this.taskSurfaces = taskSurfaces.clone();
+            this.displays = displays.clone(); this.taskTokens = taskTokens.clone();
+            this.uids = uids.clone(); this.offsets = offsets.clone();
+            this.activities = activities.clone(); this.windows = windows.clone();
+            this.parents = parents.clone(); this.surfaces = surfaces.clone();
+            this.channels = channels.clone(); this.clients = clients.clone(); this.facts = facts.clone();
+            final int t = this.tasks.length, n = this.windows.length;
+            if (this.taskSurfaces.length != t || this.displays.length != t || this.taskTokens.length != t || this.uids.length != t ||
+                    this.offsets.length != t + 1 || this.offsets[0] != 0 || this.offsets[t] != n ||
+                    this.activities.length != n || this.parents.length != n || this.surfaces.length != n ||
+                    this.channels.length != n || this.clients.length != n || this.facts.length != n * 6) {
+                throw new IllegalArgumentException("complete roster columns");
+            }
+            final IdentityHashMap<Object, Boolean> seenTasks = new IdentityHashMap<>();
+            final IdentityHashMap<Object, Integer> seenWindows = new IdentityHashMap<>();
+            for (int i = 0; i < n; ++i) {
+                if (this.windows[i] == null || seenWindows.put(this.windows[i], i) != null) {
+                    throw new IllegalArgumentException("distinct actual windows");
+                }
+            }
+            final java.util.HashSet<Integer> layers = new java.util.HashSet<>();
+            final java.util.HashSet<Long> tokens = new java.util.HashSet<>();
+            for (int task = 0; task < t; ++task) {
+                final int start = this.offsets[task], end = this.offsets[task + 1];
+                if (this.tasks[task] == null || seenTasks.put(this.tasks[task], true) != null ||
+                        this.taskSurfaces[task] == null || !this.taskSurfaces[task].isValid() ||
+                        this.taskSurfaces[task].getLayerId() <= 0 ||
+                        !layers.add(this.taskSurfaces[task].getLayerId()) ||
+                        this.displays[task] <= 0 || this.taskTokens[task] < 0 ||
+                        (this.taskTokens[task] > 0 && !tokens.add(this.taskTokens[task])) ||
+                        this.uids[task] < 0 || start < 0 ||
+                        end < start || end > n || end - start > 256) {
+                    throw new IllegalArgumentException("complete bounded Task observations");
+                }
+                for (int i = start; i < end; ++i) {
+                    final int layer = this.facts[i * 6], state = this.facts[i * 6 + 5];
+                    final Integer parent = this.parents[i] == null ? null : seenWindows.get(this.parents[i]);
+                    if (this.activities[i] == null || this.clients[i] == null || (state & ~63) != 0 ||
+                            (this.parents[i] != null && (parent == null || parent < start ||
+                                parent >= end || parent == i)) ||
+                            (this.surfaces[i] == null ? layer != 0 :
+                                !this.surfaces[i].isValid() || layer <= 0 ||
+                                this.surfaces[i].getLayerId() != layer || !layers.add(layer))) {
+                        throw new IllegalArgumentException("exact child observations");
+                    }
+                }
+            }
+            // Deliberately NO channel/client dedup, secure-flag clearing, or
+            // stock-policy interpretation. WMS resolves protected/foreign rows.
+        }
+        public boolean isForFrame(Object value) { return frame == value; }
+    }
+
+    /** PRIVATE one-root producer observation, NOT Parcelable/authority. It
+     * retains the actual WMS mirror owner/submission/Task/SurfaceControls and
+     * exact existing roster. No numeric layer ID can construct this packet.
+     * Receipt success is observation-only, never full-frame SF acceptance. */
+    public static final class ExternalDesktopStageRoot {
+        private final Object frame, submission, producer, task;
+        private final ExternalDesktopStageRoster roster;
+        private final SurfaceControl source, root, destinationParent;
+        private final long[] endpoints;
+        private final int[] geometry;
+        public ExternalDesktopStageRoot(Object frame, ExternalDesktopStageRoster roster, Object submission,
+                Object producer, Object task, SurfaceControl source, SurfaceControl root,
+                SurfaceControl destinationParent, long[] endpoints, int[] geometry) {
+            if (frame == null || roster == null || !roster.isForFrame(frame) ||
+                    submission == null || producer == null || task == null ||
+                    source == null || root == null || destinationParent == null ||
+                    !source.isValid() || !root.isValid() || !destinationParent.isValid() ||
+                    source == root || root == destinationParent || source == destinationParent ||
+                    endpoints == null || endpoints.length != 4 || geometry == null || geometry.length != 8) {
+                throw new IllegalArgumentException("exact bounded actual root observation");
+            }
+            this.frame=frame; this.roster=roster; this.submission=submission; this.producer=producer;
+            this.task=task; this.source=source; this.root=root; this.destinationParent=destinationParent;
+            this.endpoints=endpoints.clone(); this.geometry=geometry.clone();
+            if (this.endpoints[0] <= 0 || this.endpoints[1] <= 0 || this.endpoints[2] <= 0 ||
+                    this.endpoints[3] <= 0 || this.endpoints[0] == this.endpoints[2]) {
+                throw new IllegalArgumentException("distinct real lease endpoints");
+            }
+            for (int v:this.geometry) if (v < -32768 || v > 32768) {
+                throw new IllegalArgumentException("bounded pixel coordinates");
+            }
+            final long w=(long)this.geometry[2]-this.geometry[0];
+            final long h=(long)this.geometry[3]-this.geometry[1];
+            if (this.geometry[0] < 0 || this.geometry[1] < 0 || w <= 0 || h <= 0 ||
+                    w > 32768 || h > 32768 || w != (long)this.geometry[6]-this.geometry[4] ||
+                    h != (long)this.geometry[7]-this.geometry[5]) {
+                throw new IllegalArgumentException("unscaled Task-local crop");
+            }
+        }
+        public boolean isFor(Object frame, ExternalDesktopStageRoster roster, Object submission) {
+            return this.frame == frame && this.roster == roster && this.submission == submission;
+        }
+        public boolean isFor(Object frame, ExternalDesktopStageRoster roster) {
+            return this.frame == frame && this.roster == roster;
+        }
+    }
+
+    /** PRIVATE wakeup only; neither a borrowed authority nor an activation callback. */
+    public interface ExternalDesktopStageBatchListener { void onWindowInfosBatch(long batch); }
+    public boolean setExternalDesktopNativeStageBatchListener(ExternalDesktopStageTicket ticket, Object frame,
+            ExternalDesktopStageBatchListener listener) { return false; }
+    public boolean refreshExternalDesktopNativeStageClaims(ExternalDesktopStageTicket ticket, Object frame,
+            ExternalDesktopStageRoster roster, long batch, int uid, int user, long generation,
+            long now, byte[] signer, long[] topology, long[] expires) { return false; }
+
+    /** PRIVATE pre-apply value handoff. The real ticket/frame is mandatory;
+     * atlas/origins/seams are intent DATA, never a Java-issued StageKey/lease.
+     * Success means real native intent admission only, not Task/SF application. */
+    public long[] prepareExternalDesktopNativeAtlasIntent(ExternalDesktopStageTicket ticket, Object frame,
+            long atlasRevision, long[] actual, long[] desired, long[] origins, long[] seams,
+            int[] rotations, int[] observedRotations, int activeUser, boolean enabled, boolean locked,
+            int uid, int user, long generation, long now, byte[] signer,
+            long[] topology, long[] expires) { return null; }
+
+    /** Private complete WMS producer-fence path. 0 unavailable,1 waiting,
+     * 2 actual native protocol ACTIVE; NEVER an APK APPLIED acknowledgment. */
+    public int progressExternalDesktopNativeAtlasEpoch(ExternalDesktopStageTicket ticket, Object frame,
+            ExternalDesktopStageRoster roster, long batch, long[] actual, int[] rotations,
+            int activeUser, boolean enabled, boolean locked, int uid, int user,
+            long generation, long now, byte[] signer, long[] topology, long[] expires) { return 0; }
+
+    /** PRIVATE renewal of the exact admitted ORIGINAL intent. Native chooses
+     * the deadline from fresh independent lease evidence and issues a newer
+     * EpochOwner ticket. No Java StageKey, proposed expiry or geometry replay. */
+    public ExternalDesktopStageTicket renewExternalDesktopNativeAtlasIntent(ExternalDesktopStageTicket ticket, Object frame,
+            ExternalDesktopStageRoster roster, long[] actual, int[] rotations,
+            int activeUser, boolean enabled, boolean locked, int uid, int user,
+            long generation, long now, byte[] signer, long[] topology, long[] expires) { return null; }
+
+    /** ONE native locked publication of a completely fenced renewed binding.
+     * Empty transaction listener completion is not a full native B0 batch. */
+    public boolean observeExternalDesktopNativeAtlasRenewalBinding(ExternalDesktopStageTicket ticket, Object frame,
+            ExternalDesktopStageRoster roster, ExternalDesktopStageRoot[] roots, int uid, int user,
+            long generation, long now, byte[] signer, long[] topology, long[] expires) { return false; }
+
+    public boolean observeExternalDesktopNativeStageRoots(ExternalDesktopStageTicket ticket, Object frame,
+            ExternalDesktopStageRoster roster, ExternalDesktopStageRoot[] roots, int uid, int user,
+            long generation, long now, byte[] signer, long[] topology, long[] expires) { return false; }
+
+    /** Complete roster handoff is optional/default-off and observation-only.
+     * Old submission methods remain unchanged for the prior inert path. */
+    public boolean beginExternalDesktopNativeStageRoster(ExternalDesktopStageTicket ticket, Object frame,
+            ExternalDesktopStageRoster roster, long displayToken, long serial, int uid, int user,
+            long generation, long now, byte[] signer, long[] topology, long[] expires) { return false; }
+    public boolean noteExternalDesktopNativeStageRoster(ExternalDesktopStageTicket ticket, Object frame,
+            ExternalDesktopStageRoster roster, long displayToken, long serial, boolean inputReported,
+            int uid, int user, long generation, long now, byte[] signer, long[] topology, long[] expires) { return false; }
+
+    /** All nonterminal operations require a fresh complete WMS witness under
+     * WM's global lock; JNI/dispatcher then borrow the same existing UI lease. */
+    public abstract ExternalDesktopStageTicket reserveExternalDesktopNativeStageSubmission(Object frame,
+            int uid, int user, long generation, long now, byte[] signer,
+            long[] topology, long[] expires);
+    public abstract boolean beginExternalDesktopNativeStageSubmission(ExternalDesktopStageTicket ticket, Object frame,
+            long displayToken, long serial, int uid, int user, long generation, long now,
+            byte[] signer, long[] topology, long[] expires);
+    public abstract boolean noteExternalDesktopNativeStageSubmission(ExternalDesktopStageTicket ticket, Object frame,
+            long displayToken, long serial, boolean inputReported,
+            int uid, int user, long generation, long now,
+            byte[] signer, long[] topology, long[] expires);
+    /** No live view required for terminal close, but BOTH object fences remain. */
+    public abstract boolean closeExternalDesktopNativeStageSubmission(ExternalDesktopStageTicket ticket, Object frame);
+    public abstract boolean invalidateExternalDesktopNativeStageSubmission(ExternalDesktopStageTicket ticket,
+            Object frame, long displayToken, long serial);
 
     // Backup and restore information for custom input gestures.
     public static final int BACKUP_CATEGORY_INPUT_GESTURES = 0;
@@ -83,6 +320,19 @@ public abstract class InputManagerInternal {
      * about changes in the displays topology.
      */
     public abstract void setDisplayTopology(DisplayTopologyGraph topology);
+
+    /** PRIVATE opt-in synchronous WMS lease borrow, never a Binder/public API.
+     * Only call under WM's global lock after exact nativeStageWitness resolution.
+     * expectedClientUid is authenticated Session.owner.uid, not PM's replacement
+     * UID or a Task owner. Arrays are freshly copied OS observations; no object,
+     * array or pointer may be retained by this local/native call. Native borrows
+     * the existing UI claim under dispatcher lock; false never permits input.
+     * This is not stage submission, an epoch or transaction completion. */
+    public boolean lendExternalDesktopNativeStageAuthority(int expectedClientUid, int userId,
+            long generation, long observedAt, byte[] signer,
+            long[] topologySnapshot, long[] expiresByDisplay) {
+        return false; // Explicitly unsupported by any non-native implementation.
+    }
 
     /**
      * Called by the power manager to tell the input manager whether it should start

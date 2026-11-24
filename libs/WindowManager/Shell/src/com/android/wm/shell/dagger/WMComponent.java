@@ -73,7 +73,11 @@ public interface WMComponent {
      */
     default void init() {
         getShell().onInit();
+        getExternalDesktopController().initialize();
     }
+
+    @WMSingleton
+    com.android.wm.shell.externaldesktop.ExternalDesktopController getExternalDesktopController();
 
     // Interfaces provided to SysUI
 

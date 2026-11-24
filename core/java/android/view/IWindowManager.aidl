@@ -20,6 +20,7 @@ import com.android.internal.os.IResultReceiver;
 import com.android.internal.policy.IKeyguardDismissCallback;
 import com.android.internal.policy.IKeyguardLockedStateListener;
 import com.android.internal.policy.IShortcutService;
+import com.android.internal.policy.IExternalDesktopKeyReceiver;
 
 import android.app.IApplicationThread;
 import android.app.IAssistDataReceiver;
@@ -575,6 +576,10 @@ interface IWindowManager
      * @hide
      */
     void registerShortcutKey(in long shortcutCode, IShortcutService keySubscriber);
+
+    /** SystemUI-only, expiring external-desktop command lease. Not an APK input API. */
+    boolean setExternalDesktopShortcutLease(int displayId, int userId, long generation,
+            long expiresElapsedRealtime, IShortcutService receiver);
 
     /**
      * Create an input consumer by name and display id.
@@ -1252,4 +1257,46 @@ interface IWindowManager
      * Returns whether the display with {@code displayId} ignores orientation request.
      */
     boolean getIgnoreOrientationRequest(int displayId);
+
+    /** SystemUI-only external-task focus lease, independent of shortcut capture. */
+    boolean setExternalDesktopFocusLease(int displayId, int userId, long generation,
+            long expiresElapsedRealtime, in IBinder[] taskTokens, IBinder owner);
+
+    /** SystemUI-only authoritative focus observation, including empty desktops. */
+    int getExternalDesktopFocusedDisplayId();
+
+    /** SystemUI-only native-object bridge; never exposed by the APK SDK. */
+    long[] getExternalDesktopNativeDisplayState(in int[] displayIds);
+    long[] getExternalDesktopNativeTaskState(int userId, long generation, IBinder owner,
+            in IBinder[] taskTokens);
+    boolean setExternalDesktopNativeUiLease(int displayId, int userId, long generation,
+            long expiresElapsedRealtime, IBinder owner);
+    boolean applyExternalDesktopNativeFrame(int userId, int expectedClientUid, long generation, IBinder owner,
+            in IBinder[] taskTokens, in int[] expectedUids, in long[] current, in long[] desired);
+
+    boolean applyExternalDesktopNativeSignedFrame(int userId, int expectedClientUid, long generation, IBinder owner,
+            in IBinder[] taskTokens, in int[] expectedUids, in long[] current, in long[] desired);
+    boolean isExternalDesktopNativeFrameApplied(int userId, long generation, IBinder owner,
+            in IBinder[] taskTokens, in int[] expectedUids, in long[] current, in long[] desired);
+    boolean operateExternalDesktopNativeTask(int userId, long generation, IBinder owner,
+            IBinder taskToken, int expectedUid, boolean close);
+    boolean transferExternalDesktopNativeTask(int userId, long generation, IBinder owner,
+            IBinder taskToken, int expectedUid, long destinationDisplayToken);
+    boolean isExternalDesktopNativeUiDisplay(int displayId);
+
+    /** Opaque exact-task namespace across SystemUI death; SystemUI-only. */
+    long getExternalDesktopNativeIdentityEpoch();
+
+    /** Native protected-window observation; SystemUI-only, no APK authority. */
+    boolean isExternalDesktopNativeInteractionBlocked(int userId);
+    /** SystemUI-only opt-in fixed control-key lease. */
+    boolean setExternalDesktopShortcutKeyLease(int displayId, int userId, long generation,
+            long expiresElapsedRealtime, IShortcutService receiver);
+    /** Immutable product input prefix; not shortcut authority. */
+    int getExternalDesktopShortcutPrefix();
+    /** SystemUI-only physical grabs on an existing external desktop claim.
+     * Triples are scanCode, normalized modifiers, anyModifier (0 or 1). */
+    boolean setExternalDesktopKeyGrabs(int displayId, int userId, long generation,
+            long expiresElapsedRealtime, in int[] grabs,
+            IExternalDesktopKeyReceiver receiver);
 }

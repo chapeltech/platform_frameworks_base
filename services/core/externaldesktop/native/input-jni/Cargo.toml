@@ -1,0 +1,31 @@
+[package]
+name = "external-desktop-input-jni"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+license = "LGPL-2.1-or-later"
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = []
+pixel10-shortcuts = ["external-desktop-broker-core/pixel10-shortcuts"]
+experimental-presentations = ["external-desktop-broker-core/experimental-presentations", "dep:external-desktop-native-stage", "external-desktop-native-stage/experimental-presentations"]
+
+[dependencies]
+external-desktop-broker-core = { path = "../broker-rust" }
+external-desktop-native-stage = { path = "../native-stage", optional = true }
+jni = { version = "=0.21.1", default-features = false }
+
+[profile.release]
+overflow-checks = true
+panic = "abort"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(external_desktop_stage_cpp_test)'] }
+
+[lints.clippy]
+all = "deny"

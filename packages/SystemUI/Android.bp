@@ -475,6 +475,7 @@ java_defaults {
 android_library {
     name: "SystemUI-core",
     srcs: [
+        ":external-desktop-systemui-components",
         "src/**/*.kt",
         "src/**/*.java",
         "src/**/I*.aidl",
@@ -1098,6 +1099,8 @@ android_app {
         "SystemUI-application",
     ],
     resource_dirs: [],
+    jni_libs: ["libexternal_desktop_broker_jni"],
+    use_embedded_native_libs: false,
     enable_ksp: true,
 
     use_resource_processor: true,

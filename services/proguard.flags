@@ -143,3 +143,94 @@
 -keep class com.google.android.submerge.** {
     *;
 }
+
+# BEGIN EXTERNAL_DESKTOP PRIVATE JNI59 — exact field descriptors, not a WM package keep.
+# No allowoptimization/allowobfuscation/allowshrinking: native GetFieldID
+# requires the exact declaring class, name, descriptor and instance nature.
+-keep class com.android.server.input.InputManagerInternal$ExternalDesktopStageRoot {
+    !static android.view.SurfaceControl destinationParent;
+    !static long[] endpoints;
+    !static java.lang.Object frame;
+    !static int[] geometry;
+    !static java.lang.Object producer;
+    !static android.view.SurfaceControl root;
+    !static com.android.server.input.InputManagerInternal$ExternalDesktopStageRoster roster;
+    !static android.view.SurfaceControl source;
+    !static java.lang.Object submission;
+    !static java.lang.Object task;
+}
+-keep class com.android.server.input.InputManagerInternal$ExternalDesktopStageRoster {
+    !static java.lang.Object[] activities;
+    !static android.os.IBinder[] channels;
+    !static android.os.IBinder[] clients;
+    !static long[] displays;
+    !static int[] facts;
+    !static java.lang.Object frame;
+    !static int[] offsets;
+    !static java.lang.Object[] parents;
+    !static android.view.SurfaceControl[] surfaces;
+    !static android.view.SurfaceControl[] taskSurfaces;
+    !static long[] taskTokens;
+    !static java.lang.Object[] tasks;
+    !static int[] uids;
+    !static java.lang.Object[] windows;
+}
+-keep class com.android.server.input.InputManagerInternal$ExternalDesktopStageTicket {
+    !static long epoch;
+    !static java.lang.Object frame;
+    !static long generation;
+    !static long incarnation;
+    !static java.lang.Object nativeOwner;
+}
+-keep class com.android.server.wm.ExternalDesktopNativeBridge$LayerDisplay {
+    !static android.view.SurfaceControl areaSurface;
+    !static boolean committed;
+    !static boolean inputReported;
+    !static com.android.server.wm.ExternalDesktopUiBridge$NativeLease lease;
+    !static long serial;
+    !static com.android.server.wm.ExternalDesktopNativeBridge$LayerSubmission submission;
+    !static boolean submitted;
+}
+-keep class com.android.server.wm.ExternalDesktopNativeBridge$LayerFrame {
+    !static java.util.List presentations;
+}
+-keep class com.android.server.wm.ExternalDesktopNativeBridge$LayerPresentation {
+    !static boolean committed;
+    !static android.graphics.Rect crop;
+    !static com.android.server.wm.ExternalDesktopNativeBridge$LayerDisplay destination;
+    !static com.android.server.wm.ExternalDesktopNativeBridge$LayerTask entry;
+    !static com.android.server.wm.ExternalDesktopNativeBridge$LayerFrame frame;
+    !static android.view.SurfaceControl mirror;
+    !static com.android.server.wm.ExternalDesktopNativeBridge$LayerSubmission publication;
+    !static boolean reported;
+    !static com.android.server.wm.ExternalDesktopNativeBridge$LayerDisplay source;
+    !static android.graphics.Rect target;
+    !static boolean withdrawal;
+}
+-keep class com.android.server.wm.ExternalDesktopNativeBridge$LayerRoster {
+    !static com.android.server.input.InputManagerInternal$ExternalDesktopStageRoster packet;
+}
+-keep class com.android.server.wm.ExternalDesktopNativeBridge$LayerSubmission {
+    !static com.android.server.wm.ExternalDesktopNativeBridge$LayerDisplay display;
+    !static com.android.server.wm.ExternalDesktopNativeBridge$LayerFrame frame;
+    !static com.android.server.wm.ExternalDesktopNativeBridge$LayerRoster roster;
+    !static long serial;
+    !static com.android.server.input.InputManagerInternal$ExternalDesktopStageTicket ticket;
+}
+-keep class com.android.server.wm.ExternalDesktopNativeBridge$LayerTask {
+    !static android.view.SurfaceControl surface;
+    !static com.android.server.wm.Task task;
+}
+-keep class com.android.server.wm.ExternalDesktopUiBridge$NativeLease {
+    !static long generation;
+    !static long incarnation;
+    !static int user;
+}
+# Descriptor-only anchor: keep Task identity, not its members.
+-keep class com.android.server.wm.Task {
+}
+-keep class com.android.server.input.NativeInputManagerService$NativeImpl {
+    public native boolean observeExternalDesktopStageRoots(java.lang.Object,java.lang.Object,java.lang.Object,com.android.server.input.InputManagerInternal$ExternalDesktopStageRoster,com.android.server.input.InputManagerInternal$ExternalDesktopStageRoot[],long,long,long,int,int,long,byte[],long[],long[]);
+    public native boolean observeExternalDesktopStageRoster(java.lang.Object,java.lang.Object,java.lang.Object,com.android.server.input.InputManagerInternal$ExternalDesktopStageRoster,long,long,long,long,long,int,int,long,byte[],long[],long[],int);
+}
+# END EXTERNAL_DESKTOP PRIVATE JNI59

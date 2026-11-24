@@ -221,6 +221,8 @@ public class InputManagerService extends IInputManager.Stub
 
     private final Context mContext;
     private final InputManagerHandler mHandler;
+    private final ExternalDesktopStageBatchWakeups mExternalDesktopStageBatchWakeups;
+    private final com.android.server.input.externaldesktop.NativeRetirementWork mExternalDesktopRetirementWork;
     private DisplayManagerInternal mDisplayManagerInternal;
 
     private final File mDoubleTouchGestureEnableFile;
@@ -566,7 +568,16 @@ public class InputManagerService extends IInputManager.Stub
 
         mContext = injector.getContext();
         mHandler = new InputManagerHandler(injector.getLooper());
+        mExternalDesktopStageBatchWakeups = new ExternalDesktopStageBatchWakeups(mHandler::post);
         mNative = injector.getNativeService(this);
+        final Handler retirementIo = new Handler(injector.getIoLooper());
+        mExternalDesktopRetirementWork = new com.android.server.input.externaldesktop.NativeRetirementWork(retirementIo::post,
+                () -> {
+                    if (Looper.myLooper() != retirementIo.getLooper()) {
+                        throw new IllegalStateException("Native retirement requires InputManager I/O");
+                    }
+                    return mNative.collectExternalDesktopRetiredClaims();
+                }, error -> Slog.w(TAG, "Native retirement remains unavailable", error));
         mSettingsObserver = new InputSettingsObserver(mContext, mHandler, this, mNative);
         mKeyboardLayoutManager = new KeyboardLayoutManager(mContext, mNative, mDataStore,
                 injector.getLooper());
@@ -1533,6 +1544,12 @@ public class InputManagerService extends IInputManager.Stub
                 properties -> properties.pointerIconVisible = visible);
     }
 
+    /** In-process WMS containment only; not a Binder or APK-facing API. */
+    public void setNativeDesktopPointerIconBlocked(int displayId, boolean blocked) {
+        updateAdditionalDisplayInputProperties(displayId,
+                properties -> properties.nativeDesktopPointerIconBlocked = blocked);
+    }
+
     private void setDisplayEligibilityForPointerCapture(int displayId, boolean isEligible) {
         mNative.setDisplayEligibilityForPointerCapture(displayId, isEligible);
     }
@@ -2460,6 +2477,9 @@ public class InputManagerService extends IInputManager.Stub
                     pw.println("mouseScalingEnabled: "
                             + properties.mouseScalingEnabled);
                     pw.println("pointerIconVisible: " + properties.pointerIconVisible);
+                    pw.println("nativeDesktopPointerIconBlocked: "
+                            + properties.nativeDesktopPointerIconBlocked);
+                    pw.println("appliedPointerIconVisible: " + properties.appliedPointerIconVisible);
                 }
             } finally {
                 pw.decreaseIndent();
@@ -2624,6 +2644,19 @@ public class InputManagerService extends IInputManager.Stub
         sensorPrivacyManagerInternal.setPhysicalToggleSensorPrivacy(UserHandle.USER_CURRENT, sensor,
                 enablePrivacy);
     }
+
+    // Native callback, called with NO dispatcher lock. Only a weak listener
+    // wakeup is scheduled; lease/native authority is never retained or rebuilt.
+    @SuppressWarnings("unused")
+    private void notifyExternalDesktopStageBatchObserved(long incarnation, long epoch,
+            long generation, long batch) {
+        mExternalDesktopStageBatchWakeups.offer(incarnation, epoch, generation, batch);
+    }
+
+    // Native callback without dispatcher/WM locks. No claims or authority cross
+    // JNI; the bounded Kotlin worker invokes native only on the existing I/O looper.
+    @SuppressWarnings("unused")
+    private void notifyExternalDesktopRetirementWork() { mExternalDesktopRetirementWork.signal(); }
 
     // Native callback.
     @SuppressWarnings("unused")
@@ -4100,6 +4133,208 @@ public class InputManagerService extends IInputManager.Stub
 
     private final class LocalService extends InputManagerInternal {
         @Override
+        public boolean setExternalDesktopNativeStageBatchListener(ExternalDesktopStageTicket ticket, Object frame,
+                ExternalDesktopStageBatchListener listener) {
+            return stageObjectsCurrent(ticket, frame) && listener != null &&
+                    mExternalDesktopStageBatchWakeups.register(ticket, listener);
+        }
+
+        @Override
+        public boolean refreshExternalDesktopNativeStageClaims(ExternalDesktopStageTicket ticket, Object frame,
+                ExternalDesktopStageRoster roster, long batch, int uid, int user, long generation,
+                long now, byte[] signer, long[] topology, long[] expires) {
+            if (!stageObjectsCurrent(ticket, frame) || ticket.generation != generation ||
+                    roster == null || !roster.isForFrame(frame) || batch <= 0) return false;
+            return mNative.refreshExternalDesktopStageClaims(ticket.nativeOwner, ticket.frame, frame,
+                    roster, ticket.incarnation, ticket.epoch, generation, batch,
+                    uid, user, now, signer, topology, expires);
+        }
+
+        private boolean stageObjectsCurrent(ExternalDesktopStageTicket ticket, Object frame) {
+            return ticket != null && frame != null && ticket.frame == frame &&
+                    ticket.nativeOwner == mNative && ticket.incarnation > 0 &&
+                    ticket.epoch > 0 && ticket.generation > 0;
+        }
+
+        @Override
+        public long[] prepareExternalDesktopNativeAtlasIntent(ExternalDesktopStageTicket ticket, Object frame,
+                long atlasRevision, long[] actual, long[] desired, long[] origins, long[] seams,
+                int[] rotations, int[] observedRotations, int activeUser, boolean enabled, boolean locked,
+                int uid, int user, long generation, long now, byte[] signer,
+                long[] topology, long[] expires) {
+            if (!stageObjectsCurrent(ticket, frame) || ticket.generation != generation || atlasRevision <= 0 ||
+                    actual == null || actual.length < 14 || actual.length > 1622 ||
+                    desired == null || desired.length < 7 || desired.length > 5767 ||
+                    origins == null || origins.length < 3 || origins.length > 27 || origins.length % 3 != 0 ||
+                    seams == null || seams.length > 5120 || seams.length % 5 != 0 ||
+                    rotations == null || rotations.length < 1 || rotations.length > 9 ||
+                    observedRotations == null || observedRotations.length != rotations.length) return null;
+            return mNative.prepareExternalDesktopStageIntent(ticket.nativeOwner, ticket.frame, frame,
+                    ticket.incarnation, ticket.epoch, generation, atlasRevision,
+                    actual.clone(), desired.clone(), origins.clone(), seams.clone(),
+                    rotations.clone(), observedRotations.clone(), activeUser, enabled, locked,
+                    uid, user, now, signer, topology, expires);
+        }
+
+        @Override
+        public int progressExternalDesktopNativeAtlasEpoch(ExternalDesktopStageTicket ticket, Object frame,
+                ExternalDesktopStageRoster roster, long batch, long[] actual, int[] rotations,
+                int activeUser, boolean enabled, boolean locked, int uid, int user,
+                long generation, long now, byte[] signer, long[] topology, long[] expires) {
+            if (!stageObjectsCurrent(ticket, frame) || ticket.generation != generation ||
+                    roster == null || !roster.isForFrame(frame) || batch <= 0 ||
+                    actual == null || actual.length < 14 || actual.length > 1622 ||
+                    rotations == null || rotations.length < 1 || rotations.length > 9) return 0;
+            return mNative.progressExternalDesktopStageEpoch(ticket.nativeOwner, ticket.frame, frame, roster,
+                    ticket.incarnation, ticket.epoch, generation, batch, actual.clone(), rotations.clone(),
+                    activeUser, enabled, locked, uid, user, now, signer, topology, expires);
+        }
+
+        @Override
+        public ExternalDesktopStageTicket renewExternalDesktopNativeAtlasIntent(ExternalDesktopStageTicket ticket, Object frame,
+                ExternalDesktopStageRoster roster, long[] actual, int[] rotations,
+                int activeUser, boolean enabled, boolean locked, int uid, int user,
+                long generation, long now, byte[] signer, long[] topology, long[] expires) {
+            if (!stageObjectsCurrent(ticket, frame) || ticket.generation != generation ||
+                    roster == null || !roster.isForFrame(frame) || actual == null ||
+                    actual.length < 14 || actual.length > 1622 || rotations == null ||
+                    rotations.length < 1 || rotations.length > 9) return null;
+            final long[] value = mNative.renewExternalDesktopStageIntent(ticket.nativeOwner, ticket.frame, frame,
+                    roster, ticket.incarnation, ticket.epoch, generation, actual.clone(), rotations.clone(),
+                    activeUser, enabled, locked, uid, user, now, signer, topology, expires);
+            if (value == null || value.length != 2 || value[0] != ticket.incarnation ||
+                    value[1] <= ticket.epoch) return null;
+            final long incarnation = value[0], epoch = value[1];
+            try {
+                return new ExternalDesktopStageTicket(mNative, frame, incarnation, epoch, generation);
+            } catch (RuntimeException | Error failure) {
+                try {
+                    mNative.closeExternalDesktopStageSubmission(ticket.nativeOwner, ticket.frame, frame,
+                            incarnation, epoch, generation);
+                } catch (RuntimeException | Error cleanup) {
+                    if (cleanup != failure) failure.addSuppressed(cleanup);
+                }
+                throw failure;
+            }
+        }
+
+        @Override
+        public boolean observeExternalDesktopNativeAtlasRenewalBinding(ExternalDesktopStageTicket ticket, Object frame,
+                ExternalDesktopStageRoster roster, ExternalDesktopStageRoot[] roots, int uid, int user,
+                long generation, long now, byte[] signer, long[] topology, long[] expires) {
+            if (!stageObjectsCurrent(ticket, frame) || ticket.generation != generation ||
+                    roster == null || !roster.isForFrame(frame) || roots == null ||
+                    roots.length == 0 || roots.length > 128 * 8) return false;
+            final ExternalDesktopStageRoot[] copy = roots.clone();
+            for (ExternalDesktopStageRoot root : copy) if (root == null || !root.isFor(frame, roster)) return false;
+            return mNative.observeExternalDesktopStageRenewalBinding(ticket.nativeOwner, ticket.frame, frame,
+                    roster, copy, ticket.incarnation, ticket.epoch, generation,
+                    uid, user, now, signer, topology, expires);
+        }
+
+        @Override
+        public boolean beginExternalDesktopNativeStageRoster(ExternalDesktopStageTicket ticket, Object frame,
+                ExternalDesktopStageRoster roster, long displayToken, long serial, int uid, int user,
+                long generation, long now, byte[] signer, long[] topology, long[] expires) {
+            if (!stageObjectsCurrent(ticket, frame) || ticket.generation != generation ||
+                    roster == null || !roster.isForFrame(frame)) return false;
+            return mNative.observeExternalDesktopStageRoster(ticket.nativeOwner, ticket.frame, frame,
+                    roster, ticket.incarnation, ticket.epoch, generation, displayToken, serial,
+                    uid, user, now, signer, topology, expires, 0);
+        }
+
+        @Override
+        public boolean noteExternalDesktopNativeStageRoster(ExternalDesktopStageTicket ticket, Object frame,
+                ExternalDesktopStageRoster roster, long displayToken, long serial, boolean inputReported,
+                int uid, int user, long generation, long now, byte[] signer,
+                long[] topology, long[] expires) {
+            if (!stageObjectsCurrent(ticket, frame) || ticket.generation != generation ||
+                    roster == null || !roster.isForFrame(frame)) return false;
+            return mNative.observeExternalDesktopStageRoster(ticket.nativeOwner, ticket.frame, frame,
+                    roster, ticket.incarnation, ticket.epoch, generation, displayToken, serial,
+                    uid, user, now, signer, topology, expires, inputReported ? 2 : 1);
+        }
+
+        @Override
+        public boolean observeExternalDesktopNativeStageRoots(ExternalDesktopStageTicket ticket, Object frame,
+                ExternalDesktopStageRoster roster, ExternalDesktopStageRoot[] roots, int uid, int user,
+                long generation, long now, byte[] signer, long[] topology, long[] expires) {
+            if (!stageObjectsCurrent(ticket, frame) || ticket.generation != generation ||
+                    roster == null || !roster.isForFrame(frame) || roots == null ||
+                    roots.length == 0 || roots.length > 128 * 8) return false;
+            final ExternalDesktopStageRoot[] copy = roots.clone();
+            for (ExternalDesktopStageRoot root:copy) {
+                if (root == null || !root.isFor(frame, roster)) return false;
+            }
+            return mNative.observeExternalDesktopStageRoots(ticket.nativeOwner, ticket.frame, frame,
+                    roster, copy, ticket.incarnation, ticket.epoch, generation,
+                    uid, user, now, signer, topology, expires);
+        }
+
+        @Override
+        public ExternalDesktopStageTicket reserveExternalDesktopNativeStageSubmission(Object frame,
+                int uid, int user, long generation, long now, byte[] signer,
+                long[] topology, long[] expires) {
+            if (frame == null) return null;
+            final long[] value = mNative.reserveExternalDesktopStageSubmission(mNative, frame,
+                    uid, user, generation, now, signer, topology, expires);
+            if (value == null || value.length != 2 || value[0] <= 0 || value[1] <= 0) return null;
+            return new ExternalDesktopStageTicket(mNative, frame, value[0], value[1], generation);
+        }
+
+        @Override
+        public boolean beginExternalDesktopNativeStageSubmission(ExternalDesktopStageTicket ticket, Object frame,
+                long displayToken, long serial, int uid, int user, long generation, long now,
+                byte[] signer, long[] topology, long[] expires) {
+            if (!stageObjectsCurrent(ticket, frame) || ticket.generation != generation) return false;
+            return mNative.beginExternalDesktopStageSubmission(ticket.nativeOwner, ticket.frame, frame,
+                    ticket.incarnation, ticket.epoch, generation, displayToken, serial,
+                    uid, user, now, signer, topology, expires);
+        }
+
+        @Override
+        public boolean noteExternalDesktopNativeStageSubmission(ExternalDesktopStageTicket ticket, Object frame,
+                long displayToken, long serial, boolean inputReported,
+                int uid, int user, long generation, long now,
+                byte[] signer, long[] topology, long[] expires) {
+            if (!stageObjectsCurrent(ticket, frame) || ticket.generation != generation) return false;
+            return mNative.noteExternalDesktopStageSubmission(ticket.nativeOwner, ticket.frame, frame,
+                    ticket.incarnation, ticket.epoch, generation, displayToken, serial,
+                    uid, user, now, signer, topology, expires, inputReported);
+        }
+
+        @Override
+        public boolean closeExternalDesktopNativeStageSubmission(ExternalDesktopStageTicket ticket, Object frame) {
+            // Terminal close never depends on an available/parseable Live view.
+            if (!stageObjectsCurrent(ticket, frame)) return false;
+            mExternalDesktopStageBatchWakeups.clear(ticket); // Callback disposal, never claim/tail retirement.
+            return mNative.closeExternalDesktopStageSubmission(ticket.nativeOwner, ticket.frame, frame,
+                    ticket.incarnation, ticket.epoch, ticket.generation);
+        }
+
+        @Override
+        public boolean invalidateExternalDesktopNativeStageSubmission(ExternalDesktopStageTicket ticket,
+                Object frame, long displayToken, long serial) {
+            if (!stageObjectsCurrent(ticket, frame)) return false;
+            return mNative.invalidateExternalDesktopStageSubmission(ticket.nativeOwner, ticket.frame, frame,
+                    ticket.incarnation, ticket.epoch, ticket.generation, displayToken, serial);
+        }
+
+        @Override
+        public boolean lendExternalDesktopNativeStageAuthority(int expectedClientUid, int userId,
+                long generation, long observedAt, byte[] signer,
+                long[] topologySnapshot, long[] expiresByDisplay) {
+            // Local system_server-only path. No Binder identity clearing,
+            // authority issuance, cached witness, handler or asynchronous hop.
+            if (signer == null || signer.length != 32 || topologySnapshot == null ||
+                    topologySnapshot.length < 14 || topologySnapshot.length > 86 ||
+                    expiresByDisplay == null || expiresByDisplay.length < 1 ||
+                    expiresByDisplay.length > 9) return false;
+            return mNative.lendExternalDesktopStageAuthority(expectedClientUid, userId,
+                    generation, observedAt, signer, topologySnapshot, expiresByDisplay);
+        }
+
+        @Override
         public void setDisplayViewports(List<DisplayViewport> viewports) {
             setDisplayViewportsInternal(viewports);
         }
@@ -4421,6 +4656,15 @@ public class InputManagerService extends IInputManager.Stub
         // Whether the pointer icon should be visible or hidden on this display.
         public boolean pointerIconVisible;
 
+        // Independent of the display owner's requested visibility. Releasing
+        // containment must not make an intentionally hidden pointer visible.
+        public boolean nativeDesktopPointerIconBlocked;
+        public boolean appliedPointerIconVisible = DEFAULT_POINTER_ICON_VISIBLE;
+
+        public boolean effectivePointerIconVisible() {
+            return pointerIconVisible && !nativeDesktopPointerIconBlocked;
+        }
+
         // Whether to show the positions of the touches on the given display, despite the global
         // setting for "show touches" being turned off.
         public boolean forceShowTouches;
@@ -4432,12 +4676,17 @@ public class InputManagerService extends IInputManager.Stub
         public boolean allDefaults() {
             return mouseScalingEnabled == DEFAULT_MOUSE_SCALING_ENABLED
                     && pointerIconVisible == DEFAULT_POINTER_ICON_VISIBLE
+                    && !nativeDesktopPointerIconBlocked
+                    && appliedPointerIconVisible == DEFAULT_POINTER_ICON_VISIBLE
                     && forceShowTouches == DEFAULT_FORCE_SHOW_TOUCHES;
         }
 
         public void reset() {
             mouseScalingEnabled = DEFAULT_MOUSE_SCALING_ENABLED;
             pointerIconVisible = DEFAULT_POINTER_ICON_VISIBLE;
+            nativeDesktopPointerIconBlocked = false;
+            // Keep the last successfully applied native value until the updater
+            // restores it, including retries after a failed JNI transition.
             forceShowTouches = DEFAULT_FORCE_SHOW_TOUCHES;
         }
     }
@@ -4451,12 +4700,14 @@ public class InputManagerService extends IInputManager.Stub
                 properties = new AdditionalDisplayInputProperties();
                 mAdditionalDisplayInputProperties.put(displayId, properties);
             }
-            final boolean oldPointerIconVisible = properties.pointerIconVisible;
+            final boolean oldPointerIconVisible = properties.appliedPointerIconVisible;
             final boolean oldMouseScalingEnabled = properties.mouseScalingEnabled;
             final boolean oldShowTouchesEnabled = properties.forceShowTouches;
             updater.accept(properties);
-            if (oldPointerIconVisible != properties.pointerIconVisible) {
-                mNative.setPointerIconVisibility(displayId, properties.pointerIconVisible);
+            final boolean pointerIconVisible = properties.effectivePointerIconVisible();
+            if (oldPointerIconVisible != pointerIconVisible) {
+                mNative.setPointerIconVisibility(displayId, pointerIconVisible);
+                properties.appliedPointerIconVisible = pointerIconVisible;
             }
             if (oldMouseScalingEnabled != properties.mouseScalingEnabled) {
                 mNative.setMouseScalingEnabled(displayId,

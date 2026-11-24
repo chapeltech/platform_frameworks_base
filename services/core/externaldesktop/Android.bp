@@ -1,0 +1,37 @@
+package { default_applicable_licenses: ["external_desktop_license"] }
+
+license {
+    name: "external_desktop_license",
+    visibility: [
+        ":__subpackages__",
+        "//frameworks/base/libs/WindowManager/Shell/externaldesktop:__subpackages__",
+        "//frameworks/base/packages/SystemUI/externaldesktop:__subpackages__",
+    ],
+    license_kinds: ["SPDX-license-identifier-LGPL-2.1"],
+    license_text: ["LICENSE"],
+}
+
+filegroup {
+    name: "external-desktop-controller-identity",
+    srcs: ["identity/ControllerSigner.kt"],
+    visibility: [
+        "//frameworks/base/services/core",
+        "//frameworks/base/libs/WindowManager/Shell",
+    ],
+}
+
+filegroup {
+    name: "external-desktop-server-sources",
+    srcs: ["input/**/*.kt", "src/**/*.kt"],
+    visibility: ["//frameworks/base/services/core"],
+}
+
+java_test_host {
+    name: "ExternalDesktopKeyGrabTests",
+    srcs: [
+        "input/**/PhysicalKeyGrabs.kt",
+        "tests/**/PhysicalKeyGrabsTest.kt",
+    ],
+    static_libs: ["junit"],
+    test_suites: ["general-tests"],
+}

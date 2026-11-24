@@ -1782,6 +1782,10 @@ public class WindowManagerService extends IWindowManager.Stub
             // If this is a child window, we want to apply the same type checking rules as the
             // parent window type.
             final int rootType = hasParent ? parentWindow.mAttrs.type : type;
+            // Serialize native takeover with actual root-type admission.
+            if (ExternalDesktopNativeDecorations.rejects(displayContent, rootType)) {
+                return WindowManagerGlobal.ADD_INVALID_TYPE;
+            }
 
             boolean addToastWindowRequiresToken = false;
 
@@ -1826,6 +1830,8 @@ public class WindowManagerService extends IWindowManager.Stub
                     ProtoLog.w(WM_ERROR, "Attempted to add window with exiting application token "
                             + ".%s Aborting.", token);
                     return WindowManagerGlobal.ADD_APP_EXITING;
+                } else if (ExternalDesktopNativeWallpapers.rejectsWindow(displayContent, activity)) {
+                    return WindowManagerGlobal.ADD_INVALID_TYPE;
                 } else if (type == TYPE_APPLICATION_STARTING) {
                     if (activity.mStartingWindow != null) {
                         ProtoLog.w(WM_ERROR, "Attempted to add starting window to "
@@ -3709,6 +3715,9 @@ public class WindowManagerService extends IWindowManager.Stub
         synchronized (mGlobalLock) {
             final DisplayContent displayContent = mRoot.getDisplayContent(displayId);
             if (displayContent != null && mRoot.getTopChild() != displayContent) {
+                if (ExternalDesktopNativeBridge.preventNativeDisplayRaise(this, displayContent)) {
+                    return false;
+                }
                 // Check whether anything prevents us from moving the display to the top.
                 if (!displayContent.canStealTopFocus()) {
                     ProtoLog.i(WM_DEBUG_FOCUS_LIGHT,
@@ -6160,6 +6169,7 @@ public class WindowManagerService extends IWindowManager.Stub
                 return;
             }
             mFocusedInputTarget = newTarget;
+            ExternalDesktopFocusBridge.onInputFocusChanged(this, newTarget);
 
             mAccessibilityController.onFocusChanged(lastTarget, newTarget);
             ProtoLog.i(WM_DEBUG_FOCUS_LIGHT, "Focus changing: %s -> %s", lastTarget, newTarget);
@@ -8217,7 +8227,8 @@ public class WindowManagerService extends IWindowManager.Stub
                         + "not exist: %d", displayId);
                 return false;
             }
-            return displayContent.isSystemDecorationsSupported();
+            return !ExternalDesktopUiBridge.owns(displayContent)
+                    && displayContent.isSystemDecorationsSupported();
         }
     }
 
@@ -8312,6 +8323,119 @@ public class WindowManagerService extends IWindowManager.Stub
                 }
             }
         }
+    }
+
+    <T> T withExternalDesktopGlobalLock(java.util.function.Supplier<T> action) {
+        synchronized (mGlobalLock) {
+            return action.get();
+        }
+    }
+
+    @Override
+    public int getExternalDesktopFocusedDisplayId() {
+        return ExternalDesktopFocusBridge.focusedDisplay(this);
+    }
+
+    @Override
+    public long[] getExternalDesktopNativeDisplayState(int[] displayIds) {
+        return ExternalDesktopUiBridge.nativeDisplayState(this, displayIds);
+    }
+
+    @Override
+    public long[] getExternalDesktopNativeTaskState(int userId, long generation, IBinder owner,
+            IBinder[] taskTokens) {
+        return ExternalDesktopNativeBridge.taskState(this, userId, generation, owner, taskTokens);
+    }
+
+    @Override
+    public boolean setExternalDesktopNativeUiLease(int displayId, int userId, long generation,
+            long expiresElapsedRealtime, IBinder owner) {
+        return ExternalDesktopUiBridge.setNativeLease(this, displayId, userId, generation,
+                expiresElapsedRealtime, owner);
+    }
+
+    @Override
+    public boolean applyExternalDesktopNativeFrame(int userId, int expectedClientUid, long generation, IBinder owner,
+            IBinder[] taskTokens, int[] expectedUids, long[] current, long[] desired) {
+        return ExternalDesktopNativeBridge.applyFrame(this, userId, expectedClientUid, generation, owner,
+                taskTokens, expectedUids, current, desired);
+    }
+
+    @Override
+    public boolean applyExternalDesktopNativeSignedFrame(int userId, int expectedClientUid, long generation, IBinder owner,
+            IBinder[] taskTokens, int[] expectedUids, long[] current, long[] desired) {
+        return ExternalDesktopNativeBridge.applySignedFrame(this, userId, expectedClientUid, generation, owner,
+                taskTokens, expectedUids, current, desired);
+    }
+
+    @Override
+    public boolean isExternalDesktopNativeFrameApplied(int userId, long generation, IBinder owner,
+            IBinder[] taskTokens, int[] expectedUids, long[] current, long[] desired) {
+        return ExternalDesktopNativeBridge.frameApplied(this, userId, generation, owner,
+                taskTokens, expectedUids, current, desired);
+    }
+
+    @Override
+    public boolean operateExternalDesktopNativeTask(int userId, long generation, IBinder owner,
+            IBinder taskToken, int expectedUid, boolean close) {
+        return ExternalDesktopNativeBridge.operateTask(this, userId, generation, owner,
+                taskToken, expectedUid, close);
+    }
+
+    @Override
+    public boolean transferExternalDesktopNativeTask(int userId, long generation, IBinder owner,
+            IBinder taskToken, int expectedUid, long destinationDisplayToken) {
+        return ExternalDesktopNativeBridge.transferTask(this, userId, generation, owner,
+                taskToken, expectedUid, destinationDisplayToken);
+    }
+
+    @Override
+    public boolean isExternalDesktopNativeUiDisplay(int displayId) {
+        return ExternalDesktopNativeBridge.nativeMode(this, displayId);
+    }
+
+    @Override
+    public long getExternalDesktopNativeIdentityEpoch() {
+        return ExternalDesktopNativeBridge.identityEpoch(this);
+    }
+
+    @Override
+    public boolean isExternalDesktopNativeInteractionBlocked(int userId) {
+        return ExternalDesktopNativeBridge.interactionBlocked(this, userId);
+    }
+
+    @Override
+    public boolean setExternalDesktopFocusLease(int displayId, int userId, long generation,
+            long expiresElapsedRealtime, IBinder[] taskTokens, IBinder owner) {
+        return ExternalDesktopFocusBridge.setLease(this, displayId, userId, generation,
+                expiresElapsedRealtime, taskTokens, owner);
+    }
+
+    @Override
+    public boolean setExternalDesktopShortcutKeyLease(int displayId, int userId, long generation,
+            long expiresElapsedRealtime, IShortcutService receiver) {
+        return com.android.server.input.externaldesktop.ExternalDesktopInputBridge.setKeyLease(mContext, displayId,
+                userId, generation, expiresElapsedRealtime, receiver);
+    }
+
+    @Override
+    public boolean setExternalDesktopKeyGrabs(int displayId, int userId, long generation,
+            long expiresElapsedRealtime, int[] grabs,
+            com.android.internal.policy.IExternalDesktopKeyReceiver receiver) {
+        return com.android.server.input.externaldesktop.ExternalDesktopInputBridge.setGrabs(mContext, displayId,
+                userId, generation, expiresElapsedRealtime, grabs, receiver);
+    }
+
+    @Override
+    public int getExternalDesktopShortcutPrefix() {
+        return com.android.server.input.externaldesktop.ExternalDesktopInputBridge.shortcutPrefix(mContext);
+    }
+
+    @Override
+    public boolean setExternalDesktopShortcutLease(int displayId, int userId, long generation,
+            long expiresElapsedRealtime, IShortcutService receiver) {
+        return com.android.server.input.externaldesktop.ExternalDesktopInputBridge.setLease(mContext, displayId, userId,
+                generation, expiresElapsedRealtime, receiver);
     }
 
     @Override

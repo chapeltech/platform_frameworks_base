@@ -49,6 +49,55 @@ interface NativeInputManagerService {
 
     void setDisplayTopology(DisplayTopologyGraph topologyGraph);
 
+    // Private I/O work continuation, not a claim/lease or completion result.
+    boolean collectExternalDesktopRetiredClaims();
+
+    boolean lendExternalDesktopStageAuthority(int expectedClientUid, int userId,
+            long generation, long observedAt, byte[] signer,
+            long[] topologySnapshot, long[] expiresByDisplay);
+    long[] reserveExternalDesktopStageSubmission(Object owner, Object frame, int uid, int user,
+            long generation, long now, byte[] signer, long[] topology, long[] expires);
+    boolean observeExternalDesktopStageRoster(Object owner, Object expectedFrame, Object frame,
+            InputManagerInternal.ExternalDesktopStageRoster roster, long incarnation, long epoch,
+            long generation, long displayToken, long serial, int uid, int user, long now,
+            byte[] signer, long[] topology, long[] expires, int operation);
+    boolean observeExternalDesktopStageRoots(Object owner, Object expectedFrame, Object frame,
+            InputManagerInternal.ExternalDesktopStageRoster roster, InputManagerInternal.ExternalDesktopStageRoot[] roots,
+            long incarnation, long epoch, long generation, int uid, int user, long now,
+            byte[] signer, long[] topology, long[] expires);
+    boolean refreshExternalDesktopStageClaims(Object owner, Object expectedFrame, Object frame,
+            InputManagerInternal.ExternalDesktopStageRoster roster, long incarnation, long epoch,
+            long generation, long batch, int uid, int user, long now,
+            byte[] signer, long[] topology, long[] expires);
+    long[] prepareExternalDesktopStageIntent(Object owner, Object expectedFrame, Object frame,
+            long incarnation, long epoch, long generation, long atlasRevision,
+            long[] actual, long[] desired, long[] origins, long[] seams,
+            int[] rotations, int[] observedRotations, int activeUser, boolean enabled, boolean locked,
+            int uid, int user, long now, byte[] signer, long[] topology, long[] expires);
+    int progressExternalDesktopStageEpoch(Object owner, Object expectedFrame, Object frame,
+            InputManagerInternal.ExternalDesktopStageRoster roster, long incarnation, long epoch, long generation,
+            long batch, long[] actual, int[] rotations, int activeUser, boolean enabled, boolean locked,
+            int uid, int user, long now, byte[] signer, long[] topology, long[] expires);
+    long[] renewExternalDesktopStageIntent(Object owner, Object expectedFrame, Object frame,
+            InputManagerInternal.ExternalDesktopStageRoster roster, long incarnation, long epoch, long generation,
+            long[] actual, int[] rotations, int activeUser, boolean enabled, boolean locked,
+            int uid, int user, long now, byte[] signer, long[] topology, long[] expires);
+    boolean observeExternalDesktopStageRenewalBinding(Object owner, Object expectedFrame, Object frame,
+            InputManagerInternal.ExternalDesktopStageRoster roster, InputManagerInternal.ExternalDesktopStageRoot[] roots,
+            long incarnation, long epoch, long generation, int uid, int user, long now,
+            byte[] signer, long[] topology, long[] expires);
+    boolean beginExternalDesktopStageSubmission(Object owner, Object expectedFrame, Object frame,
+            long incarnation, long epoch, long generation, long displayToken, long serial,
+            int uid, int user, long now, byte[] signer, long[] topology, long[] expires);
+    boolean noteExternalDesktopStageSubmission(Object owner, Object expectedFrame, Object frame,
+            long incarnation, long epoch, long generation, long displayToken, long serial,
+            int uid, int user, long now, byte[] signer, long[] topology, long[] expires,
+            boolean inputReported);
+    boolean closeExternalDesktopStageSubmission(Object owner, Object expectedFrame, Object frame,
+            long incarnation, long epoch, long generation);
+    boolean invalidateExternalDesktopStageSubmission(Object owner, Object expectedFrame, Object frame,
+            long incarnation, long epoch, long generation, long displayToken, long serial);
+
     int getScanCodeState(int deviceId, int sourceMask, int scanCode);
 
     int getKeyCodeState(int deviceId, int sourceMask, int keyCode);
@@ -365,6 +414,8 @@ interface NativeInputManagerService {
 
     /** The native implementation of InputManagerService methods. */
     class NativeImpl implements NativeInputManagerService {
+        @Override
+        public native boolean collectExternalDesktopRetiredClaims();
         /** Pointer to native input manager service object, used by native code. */
         @SuppressWarnings({"unused", "FieldCanBeLocal"})
         private final long mPtr;
@@ -386,6 +437,70 @@ interface NativeInputManagerService {
 
         @Override
         public native void setDisplayTopology(DisplayTopologyGraph topologyGraph);
+
+        @Override
+        public native boolean lendExternalDesktopStageAuthority(int expectedClientUid, int userId,
+                long generation, long observedAt, byte[] signer,
+                long[] topologySnapshot, long[] expiresByDisplay);
+
+        @Override
+        public native long[] reserveExternalDesktopStageSubmission(Object owner, Object frame,
+                int uid, int user, long generation, long now,
+                byte[] signer, long[] topology, long[] expires);
+        @Override
+        public native boolean observeExternalDesktopStageRoster(Object owner, Object expectedFrame,
+                Object frame, InputManagerInternal.ExternalDesktopStageRoster roster,
+                long incarnation, long epoch, long generation, long displayToken, long serial,
+                int uid, int user, long now, byte[] signer, long[] topology, long[] expires,
+                int operation);
+        @Override
+        public native boolean observeExternalDesktopStageRoots(Object owner, Object expectedFrame, Object frame,
+            InputManagerInternal.ExternalDesktopStageRoster roster, InputManagerInternal.ExternalDesktopStageRoot[] roots,
+            long incarnation, long epoch, long generation, int uid, int user, long now,
+            byte[] signer, long[] topology, long[] expires);
+        @Override
+        public native boolean refreshExternalDesktopStageClaims(Object owner, Object expectedFrame, Object frame,
+                InputManagerInternal.ExternalDesktopStageRoster roster, long incarnation, long epoch,
+                long generation, long batch, int uid, int user, long now,
+                byte[] signer, long[] topology, long[] expires);
+        @Override
+        public native long[] prepareExternalDesktopStageIntent(Object owner, Object expectedFrame, Object frame,
+                long incarnation, long epoch, long generation, long atlasRevision,
+                long[] actual, long[] desired, long[] origins, long[] seams,
+                int[] rotations, int[] observedRotations, int activeUser, boolean enabled, boolean locked,
+                int uid, int user, long now, byte[] signer, long[] topology, long[] expires);
+        @Override
+        public native int progressExternalDesktopStageEpoch(Object owner, Object expectedFrame, Object frame,
+                InputManagerInternal.ExternalDesktopStageRoster roster, long incarnation, long epoch, long generation,
+                long batch, long[] actual, int[] rotations, int activeUser, boolean enabled, boolean locked,
+                int uid, int user, long now, byte[] signer, long[] topology, long[] expires);
+        @Override
+        public native long[] renewExternalDesktopStageIntent(Object owner, Object expectedFrame, Object frame,
+                InputManagerInternal.ExternalDesktopStageRoster roster, long incarnation, long epoch, long generation,
+                long[] actual, int[] rotations, int activeUser, boolean enabled, boolean locked,
+                int uid, int user, long now, byte[] signer, long[] topology, long[] expires);
+        @Override
+        public native boolean observeExternalDesktopStageRenewalBinding(Object owner, Object expectedFrame, Object frame,
+                InputManagerInternal.ExternalDesktopStageRoster roster, InputManagerInternal.ExternalDesktopStageRoot[] roots,
+                long incarnation, long epoch, long generation, int uid, int user, long now,
+                byte[] signer, long[] topology, long[] expires);
+        @Override
+        public native boolean beginExternalDesktopStageSubmission(Object owner, Object expectedFrame,
+                Object frame, long incarnation, long epoch, long generation,
+                long displayToken, long serial, int uid, int user, long now,
+                byte[] signer, long[] topology, long[] expires);
+        @Override
+        public native boolean noteExternalDesktopStageSubmission(Object owner, Object expectedFrame,
+                Object frame, long incarnation, long epoch, long generation,
+                long displayToken, long serial, int uid, int user, long now,
+                byte[] signer, long[] topology, long[] expires, boolean inputReported);
+        @Override
+        public native boolean closeExternalDesktopStageSubmission(Object owner, Object expectedFrame,
+                Object frame, long incarnation, long epoch, long generation);
+        @Override
+        public native boolean invalidateExternalDesktopStageSubmission(Object owner, Object expectedFrame,
+                Object frame, long incarnation, long epoch, long generation,
+                long displayToken, long serial);
 
         @Override
         public native int getScanCodeState(int deviceId, int sourceMask, int scanCode);

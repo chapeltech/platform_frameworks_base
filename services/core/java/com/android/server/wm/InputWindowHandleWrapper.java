@@ -137,6 +137,31 @@ class InputWindowHandleWrapper {
         mChanged = true;
     }
 
+    /** Exact fixed-shell observation, after copying changes to the surface. */
+    boolean hasExternalDesktopRegion(Region expected) {
+        return !mChanged && !mHandle.replaceTouchableRegionWithCrop
+                && (mHandle.inputConfig & (InputConfig.NOT_VISIBLE
+                        | InputConfig.PAUSE_DISPATCHING
+                        | InputConfig.DROP_INPUT_IF_OBSCURED)) == 0
+                && mHandle.touchableRegion.equals(expected)
+                && (mHandle.inputConfig & InputConfig.NOT_FOCUSABLE) != 0
+                && (mHandle.inputConfig & InputConfig.TRUSTED_OVERLAY) != 0
+                && (mHandle.inputConfig & (InputConfig.SPY | InputConfig.DROP_INPUT)) == 0
+                && ((mHandle.inputConfig & InputConfig.NOT_TOUCHABLE) != 0) == expected.isEmpty();
+    }
+
+    boolean hasExternalDesktopObserver(Region expected) {
+        return !mChanged && !mHandle.replaceTouchableRegionWithCrop
+                && (mHandle.inputConfig & (InputConfig.NOT_VISIBLE
+                        | InputConfig.PAUSE_DISPATCHING
+                        | InputConfig.DROP_INPUT_IF_OBSCURED)) == 0
+                && mHandle.touchableRegion.equals(expected)
+                && (mHandle.inputConfig & InputConfig.NOT_FOCUSABLE) != 0
+                && (mHandle.inputConfig & InputConfig.TRUSTED_OVERLAY) != 0
+                && (mHandle.inputConfig & InputConfig.SPY) != 0
+                && (mHandle.inputConfig & (InputConfig.NOT_TOUCHABLE | InputConfig.DROP_INPUT)) == 0;
+    }
+
     void setTouchableRegion(Region region) {
         if (mHandle.touchableRegion.equals(region)) {
             return;
@@ -150,6 +175,16 @@ class InputWindowHandleWrapper {
             return;
         }
         mHandle.touchableRegion.setEmpty();
+        mChanged = true;
+    }
+
+    /** Copy before the caller clips/reuses its Region. No dispatch region,
+     * trust, crop, focus or DROP_INPUT state is changed by this metadata. */
+    void setPreViewportTouchableRegion(@Nullable Region region) {
+        if (Objects.equals(mHandle.preViewportTouchableRegion, region)) {
+            return;
+        }
+        mHandle.preViewportTouchableRegion = region == null ? null : new Region(region);
         mChanged = true;
     }
 

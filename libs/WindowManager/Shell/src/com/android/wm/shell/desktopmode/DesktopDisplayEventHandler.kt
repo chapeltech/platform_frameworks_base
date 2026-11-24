@@ -227,6 +227,7 @@ class DesktopDisplayEventHandler(
         config: Configuration?,
         boundsChangeReady: Boolean = false,
     ) {
+        if (!com.android.wm.shell.externaldesktop.ExternalDesktopNativeUi.allowStockPolicy(displayId)) return
         when {
             config == null -> {}
             dpiChangedAndInsetsReadyForDisplay(displayId) -> {
@@ -470,6 +471,7 @@ class DesktopDisplayEventHandler(
     }
 
     private fun shouldCreateOrWarmUpDesk(displayId: Int, repository: DesktopRepository): Boolean {
+        if (!com.android.wm.shell.externaldesktop.ExternalDesktopNativeUi.allowStockPolicy(displayId)) return false
         if (displayId == Display.INVALID_DISPLAY) {
             logV("shouldCreateOrWarmUpDesk skipping reason: invalid display")
             return false

@@ -101,6 +101,7 @@ cc_library_static {
 cc_defaults {
     name: "libservices.core-libs",
     defaults: [
+        "external_desktop_native_stage_consumer_defaults",
         "android.hardware.graphics.common-ndk_shared",
         "android.hardware.power-ndk_shared",
     ],
