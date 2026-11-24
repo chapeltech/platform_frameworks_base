@@ -1,50 +1,62 @@
 package com.android.server.wm
 
-import android.content.Context
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
-import android.content.pm.PermissionInfo
+import android.content.pm.Signature
+import android.content.pm.SigningInfo
 import androidx.test.filters.SmallTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.`when`
-import com.android.wm.shell.externaldesktop.ControllerSigner
+import com.android.wm.shell.externaldesktop.ControllerApproval
 
-/** The product can opt in one controller certificate, never an APK-provided pin. */
 @SmallTest
 class ExternalDesktopControllerSignerTests {
-    private val permission = "com.android.externaldesktop.permission.OPEN_SETTINGS"
-    private val context = mock(Context::class.java)
+    private val name = "com.example.controller"
+    private val uid = 10123
     private val pm = mock(PackageManager::class.java)
-    private val info = PermissionInfo().apply {
-        packageName = "com.android.systemui"
-        protectionLevel = PermissionInfo.PROTECTION_SIGNATURE or PermissionInfo.PROTECTION_FLAG_KNOWN_SIGNER
+    private val signing = mock(SigningInfo::class.java)
+    private val info = PackageInfo().apply {
+        applicationInfo = ApplicationInfo().apply { uid = this@ExternalDesktopControllerSignerTests.uid }
+        firstInstallTime = 100L
+        signingInfo = signing
     }
 
     init {
-        `when`(context.packageManager).thenReturn(pm)
-        `when`(pm.getPermissionInfo(permission, 0)).thenReturn(info)
+        `when`(pm.getPackageInfo(name, PackageManager.GET_SIGNING_CERTIFICATES)).thenReturn(info)
+        `when`(pm.getPackagesForUid(uid)).thenReturn(arrayOf(name))
+        `when`(signing.apkContentsSigners).thenReturn(arrayOf(Signature(byteArrayOf(1))))
     }
 
-    @Test fun acceptsOnlyOneWellFormedSystemUiPin() {
-        assertNull(ControllerSigner.configured(context))
-        info.knownCerts = setOf("A".repeat(64))
-        assertEquals("a".repeat(64), ControllerSigner.configured(context))
-        info.knownCerts = setOf("A".repeat(64), "B".repeat(64))
-        assertNull(ControllerSigner.configured(context))
-        info.knownCerts = setOf("X".repeat(64))
-        assertNull(ControllerSigner.configured(context))
+    @Test fun normalUpdateKeepsTheInstallationIdentity() {
+        val current = checkNotNull(ControllerApproval.inspect(pm, name, 0))
+        assertEquals(current, ControllerApproval.parse(current.encode()))
+        info.lastUpdateTime = 600L
+        info.setLongVersionCode(100L)
+        assertEquals(current, ControllerApproval.inspect(pm, name, 0))
     }
 
-    @Test fun rejectsForeignAbsentOrWeakerPermission() {
-        info.knownCerts = setOf("A".repeat(64))
-        info.packageName = "com.example.controller"
-        assertNull(ControllerSigner.configured(context))
-        info.packageName = "com.android.systemui"
-        info.protectionLevel = PermissionInfo.PROTECTION_SIGNATURE
-        assertNull(ControllerSigner.configured(context))
-        `when`(pm.getPermissionInfo(permission, 0)).thenThrow(PackageManager.NameNotFoundException())
-        assertNull(ControllerSigner.configured(context))
+    @Test fun differentSignerOrNewInstallationNeverMatches() {
+        val approved = checkNotNull(ControllerApproval.inspect(pm, name, 0))
+        `when`(signing.apkContentsSigners).thenReturn(arrayOf(Signature(byteArrayOf(2))))
+        assertNotEquals(approved, ControllerApproval.inspect(pm, name, 0))
+        `when`(signing.apkContentsSigners).thenReturn(arrayOf(Signature(byteArrayOf(1))))
+        info.firstInstallTime++
+        assertNotEquals(approved, ControllerApproval.inspect(pm, name, 0))
+        `when`(pm.getPackageInfo(name, PackageManager.GET_SIGNING_CERTIFICATES))
+            .thenThrow(PackageManager.NameNotFoundException())
+        assertNull(ControllerApproval.inspect(pm, name, 0))
+    }
+
+    @Test fun nonSoleAndCrossUserOwnersAreNotEligible() {
+        assertNull(ControllerApproval.inspect(pm, name, 1))
+        `when`(pm.getPackagesForUid(uid)).thenReturn(arrayOf(name, "com.example.other"))
+        assertNull(ControllerApproval.inspect(pm, name, 0))
+        assertNull(ControllerApproval.parse(null))
+        assertNull(ControllerApproval.parse(name + " 1000 100 " + "a".repeat(64)))
     }
 }

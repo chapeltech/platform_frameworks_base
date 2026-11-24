@@ -8,7 +8,7 @@ import android.os.Binder
 import android.os.IBinder
 import android.os.SystemClock
 import android.os.UserHandle
-import android.provider.Settings
+import com.android.wm.shell.externaldesktop.ControllerApproval
 import android.util.Log
 import android.view.Display
 import android.view.KeyEvent
@@ -93,8 +93,8 @@ object ExternalDesktopInputBridge {
         state: ExternalDesktopUiBridge.ShortcutClaimState, now: Long): Boolean =
         ExternalDesktopUiBridge.shortcutClaimCurrent(state.claim) && state.claim.owner.isBinderAlive &&
         now < state.expires && state.claim.user == activeUser() && unlocked(wm) &&
-        eligible(context, state.claim.display) && Settings.Secure.getIntForUser(
-            context.contentResolver, "external_desktop_enabled", 0, state.claim.user) == 1
+        eligible(context, state.claim.display) &&
+        ControllerApproval.stillSelected(context, state.claim.user, state.claim.installation)
 
     private fun ownerActive(context: Context, wm: WindowManagerInternal, owner: Owner,
         state: ExternalDesktopUiBridge.ShortcutClaimState?, now: Long): Boolean = state != null &&
@@ -265,7 +265,7 @@ object ExternalDesktopInputBridge {
             ExternalDesktopUiBridge.shortcutClaim(display, user, generation) ?: return false
         else null
         if (receiver != null && (user != activeUser() || !unlocked(wm) || !eligible(context, display) ||
-            Settings.Secure.getIntForUser(context.contentResolver, "external_desktop_enabled", 0, user) != 1)) return false
+            claim == null || !ControllerApproval.stillSelected(context, user, claim.installation))) return false
         synchronized(lock) {
             if (receiver == null) {
                 owners[display]?.let { if (it.generation == generation) clear(it) }

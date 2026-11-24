@@ -4,14 +4,12 @@ import android.app.ActivityManager
 import android.app.WindowConfiguration
 import android.content.ComponentName
 import android.content.pm.ActivityInfo
-import android.content.pm.PackageManager
 import android.os.Binder
 import android.os.IBinder
 import android.os.InputConfig
 import android.os.Process
 import android.os.SystemClock
 import android.os.UserHandle
-import android.provider.Settings
 import android.util.Log
 import android.view.Display
 import android.view.InputChannel
@@ -22,6 +20,7 @@ import android.view.SurfaceControl
 import android.view.WindowManager
 import com.android.server.input.externaldesktop.InputNative
 import com.android.server.input.externaldesktop.ExternalDesktopInputBridge
+import com.android.wm.shell.externaldesktop.ControllerApproval
 
 /** OS-owned display objects; called under WM's global lock except setLease.
  * Ownership is independent of Android's desktop/content-mode eligibility.
@@ -29,13 +28,11 @@ import com.android.server.input.externaldesktop.ExternalDesktopInputBridge
  * protected transitions. Exact native display removal is the only release.
  */
 internal object ExternalDesktopUiBridge {
-    private val PACKAGE = com.android.wm.shell.externaldesktop.ControllerSigner.controllerPackage
-    private val home = ComponentName(PACKAGE, "$PACKAGE.ExternalHomeActivity")
-    private val launcher = ComponentName(PACKAGE, "$PACKAGE.LauncherActivity")
-    private val clientPrompt = ComponentName(PACKAGE, "$PACKAGE.DesktopPromptActivity")
-    private val shell = ComponentName(PACKAGE, "$PACKAGE.ExternalShellActivity")
     internal data class NativeLease(val dc: DisplayContent, val incarnation: Long,
-        val user: Int, val generation: Long, val owner: IBinder)
+        val user: Int, val generation: Long, val owner: IBinder,
+        val installation: ControllerApproval.Installation) {
+        fun component(suffix: String) = installation.component(suffix)
+    }
     /** Trusted in-process evidence only, not public authentication or a native
      * pointer/Binder capability. Acquire and recheck synchronously under WM's
      * global lock; never carry this witness into asynchronous work. */
@@ -59,6 +56,8 @@ internal object ExternalDesktopUiBridge {
     // conveyed in an Intent, ActivityOptions, public API, or cached HOME task.
     private val nativeHomeLaunch = ThreadLocal<NativeHomeLaunch?>()
     private class Claim(val dc: DisplayContent, val incarnation: Long) {
+        var installation: ControllerApproval.Installation? = null
+        fun component(suffix: String) = installation?.component(suffix)
         var user = -1
         var generation = 0L
         var expires = 0L
@@ -109,7 +108,8 @@ internal object ExternalDesktopUiBridge {
      * identity is intentional: a replacement owner/generation on the same
      * numeric display must never inherit an old shortcut lease. */
     internal class ShortcutClaim internal constructor(val display: Int, val user: Int,
-        val generation: Long, val incarnation: Long, internal val owner: IBinder)
+        val generation: Long, val incarnation: Long, internal val owner: IBinder,
+        internal val installation: ControllerApproval.Installation)
     /** The identity token remains stable across same-owner heartbeats while
      * this immutable state publishes only a successfully renewed deadline. */
     internal class ShortcutClaimState internal constructor(internal val claim: ShortcutClaim,
@@ -214,15 +214,16 @@ internal object ExternalDesktopUiBridge {
             // stops here and cannot publish replacement authority.
             ExternalDesktopInputBridge.onUiClaimRetired(previous)
         }
+        val installation = claim.installation ?: return
         val token = ShortcutClaim(claim.dc.displayId, claim.user, claim.generation,
-            claim.incarnation, owner)
+            claim.incarnation, owner, installation)
         shortcutClaimStates = shortcutClaimStates + (claim.dc.displayId to
             ShortcutClaimState(token, claim.expires))
     }
 
     @JvmStatic fun owns(dc: DisplayContent): Boolean = claims[dc.displayId]?.dc === dc
     @JvmStatic fun secondaryHome(dc: DisplayContent): ComponentName? =
-        if (owns(dc)) home else null
+        claims[dc.displayId]?.takeIf { it.dc === dc }?.component(".ExternalHomeActivity")
 
     internal fun enforceSystemUi(wm: WindowManagerService) {
         val context = wm.mContext
@@ -235,11 +236,8 @@ internal object ExternalDesktopUiBridge {
     /** Package replacement/removal can occur while a claimed display still
      * needs its black/input containment. A missing APK is never shell draw
      * authority, and an old cached UID must not authenticate a replacement. */
-    private fun currentOwnerUid(wm: WindowManagerService, user: Int): Int? = try {
-        wm.mContext.packageManager.getPackageUidAsUser(PACKAGE, user)
-    } catch (_: PackageManager.NameNotFoundException) {
-        null
-    }
+    private fun currentOwnerUid(wm: WindowManagerService, user: Int): Int? =
+        ControllerApproval.approved(wm.mContext, user)?.uid
 
     /** WM-lock-only identities, tied to the actual native DisplayContent, not
      * DMS uniqueId, numeric displayId, or a cached physical-monitor history. */
@@ -286,10 +284,12 @@ internal object ExternalDesktopUiBridge {
         requireReady: Boolean = true): NativeLease? {
         val claim = claims[dc.displayId]?.takeIf { it.dc === dc && it.nativeMode } ?: return null
         val owner = claim.owner?.takeIf { it.isBinderAlive } ?: return null
+        val installation = claim.installation ?: return null
+        if (!ControllerApproval.stillSelected(wm.mContext, claim.user, installation)) return null
         if ((requireReady && claim.blank) || !eligible(wm, dc, claim.user) ||
             InputNative.uiMode(dc.displayId, claim.incarnation, SystemClock.elapsedRealtime(),
                 true, wm.mCurrentUserId) != 1) return null
-        return NativeLease(dc, claim.incarnation, claim.user, claim.generation, owner)
+        return NativeLease(dc, claim.incarnation, claim.user, claim.generation, owner, installation)
     }
 
     /** Synchronous producer seam only; it allocates no new owner or authority.
@@ -370,9 +370,7 @@ internal object ExternalDesktopUiBridge {
             wm.mAtmService.lockTaskController.lockTaskModeState == ActivityManager.LOCK_TASK_MODE_NONE &&
             info.state == Display.STATE_ON && info.flags and Display.FLAG_TRUSTED != 0 &&
             info.flags and Display.FLAG_PRIVATE == 0 && info.flags and Display.FLAG_SECURE != 0 &&
-            (info.type == Display.TYPE_EXTERNAL || info.type == Display.TYPE_VIRTUAL) &&
-            Settings.Secure.getIntForUser(wm.mContext.contentResolver,
-                "external_desktop_enabled", 0, user) == 1
+            (info.type == Display.TYPE_EXTERNAL || info.type == Display.TYPE_VIRTUAL)
     }
 
     /** Original Binder caller must be platform SystemUI. The APK never sees
@@ -394,12 +392,23 @@ internal object ExternalDesktopUiBridge {
                 return@withExternalDesktopGlobalLock true
             }
             if (old != null && old.dc !== dc) return@withExternalDesktopGlobalLock false
+            val installation = ControllerApproval.approved(wm.mContext, user)
+                ?: return@withExternalDesktopGlobalLock false
+            if (old != null && old.generation == generation && old.installation != installation)
+                return@withExternalDesktopGlobalLock false
             var affected = old
             try {
                 if (old != null && old.owner != null &&
                     (old.owner != owner || old.generation != generation || old.user != user)) {
                     reconcile(wm, old)
                     if (!old.blank) return@withExternalDesktopGlobalLock false
+                }
+                if (old?.installation != null && old.installation != installation) {
+                    // Retire the old installation's exact UI before assigning
+                    // its display to a different controller. Never reparent it.
+                    controllerTasks(old, includeHome = true).forEach {
+                        it.removeImmediately("external-desktop-controller-changed")
+                    }
                 }
                 if (old == null && claims.size >= 9) return@withExternalDesktopGlobalLock false
                 val claim = old ?: Claim(dc, attachment(dc))
@@ -413,6 +422,7 @@ internal object ExternalDesktopUiBridge {
                 if (newOwner) retireShortcutClaim(claim)
                 unlink(claim)
                 claim.user = user; claim.generation = generation; claim.expires = expires
+                claim.installation = installation
                 claim.owner = owner
                 claim.nativeMode = claim.nativeMode || native
                 val death = IBinder.DeathRecipient {
@@ -544,8 +554,12 @@ internal object ExternalDesktopUiBridge {
             onRemoved(claim.dc)
             return
         }
+        val installation = claim.installation
+        val stillApproved = installation != null &&
+            ControllerApproval.stillSelected(wm.mContext, claim.user, installation)
         val mode = InputNative.uiMode(claim.dc.displayId, claim.incarnation,
-            SystemClock.elapsedRealtime(), eligible(wm, claim.dc, claim.user), wm.mCurrentUserId)
+            SystemClock.elapsedRealtime(), stillApproved && eligible(wm, claim.dc, claim.user),
+            wm.mCurrentUserId)
         if (mode != 1 || claim.owner?.isBinderAlive != true) {
             containAndRelease(wm, claim, null, "External UI reconciliation park failed")
         } else {
@@ -620,8 +634,9 @@ internal object ExternalDesktopUiBridge {
         val application = info.applicationInfo ?: return false
         return uid == pending.uid && application.uid == uid &&
             UserHandle.getUserId(uid) == live.user && info.enabled && info.exported &&
-            info.packageName == PACKAGE && application.packageName == PACKAGE &&
-            info.name == home.className && info.permission == "android.permission.STATUS_BAR_SERVICE"
+            info.packageName == live.installation.packageName && application.packageName == info.packageName &&
+            info.name == live.component(".ExternalHomeActivity").className &&
+            info.permission == "android.permission.STATUS_BAR_SERVICE"
     }
 
     private fun claimObjectsCurrent(wm: WindowManagerService, claim: Claim,
@@ -661,7 +676,8 @@ internal object ExternalDesktopUiBridge {
             root.isAttached && root.parent === area && root.isActivityTypeHome &&
             root.displayContent === dc &&
             !it.finishing && it.mUserId == claim.user && it.uid == uid && it.displayContent === dc &&
-            it.mActivityComponent == home && it.info.permission == "android.permission.STATUS_BAR_SERVICE"
+            it.mActivityComponent == claim.component(".ExternalHomeActivity") &&
+            it.info.permission == "android.permission.STATUS_BAR_SERVICE"
         }
     }
 
@@ -703,7 +719,7 @@ internal object ExternalDesktopUiBridge {
                 if (!claim.homeDrawn && claimedNativeHome(wm, claim, task) === activity && active())
                     homes.add(task)
                 if (task.isActivityTypeStandard && task.parent === area &&
-                    activity.mActivityComponent == shell &&
+                    activity.mActivityComponent == claim.component(".ExternalShellActivity") &&
                     activity.intent.getLongExtra("com.android.externaldesktop.extra.GENERATION", 0) == claim.generation &&
                     activity.intent.getLongExtra("com.android.externaldesktop.extra.DISPLAY_TOKEN", 0) == claim.incarnation &&
                     !activity.firstWindowDrawn) shells.add(task)
@@ -762,7 +778,7 @@ internal object ExternalDesktopUiBridge {
             java.util.function.Predicate { window ->
                 val activity = window.mActivityRecord
                 activity != null && activity.mUserId == claim.user &&
-                    activity.mActivityComponent == home && window.isDrawn
+                    activity.mActivityComponent == claim.component(".ExternalHomeActivity") && window.isDrawn
             }) != null
         return claim.homeDrawn
     }
@@ -816,6 +832,8 @@ internal object ExternalDesktopUiBridge {
     }
 
     private fun readinessShellWindows(dc: DisplayContent): Pair<WindowState, WindowState>? {
+        val shell = claims[dc.displayId]?.takeIf { it.dc === dc }
+            ?.component(".ExternalShellActivity") ?: return null
         val shells = mutableListOf<WindowState>()
         dc.forAllWindows(java.util.function.Consumer { candidate ->
             if (candidate.mActivityRecord?.mActivityComponent == shell &&
@@ -874,7 +892,8 @@ internal object ExternalDesktopUiBridge {
         val flags = WindowManager.LayoutParams.FLAG_SECURE or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
         if (scope.shell.uid != ownerUid || shellActivity.mUserId != lease.user || shellActivity.displayContent !== dc ||
-            shellActivity.mActivityComponent != shell || shellActivity.info.permission != "android.permission.STATUS_BAR_SERVICE" ||
+            shellActivity.mActivityComponent != lease.component(".ExternalShellActivity") ||
+            shellActivity.info.permission != "android.permission.STATUS_BAR_SERVICE" ||
             shellActivity.intent.getLongExtra("com.android.externaldesktop.extra.GENERATION", 0) != lease.generation ||
             shellActivity.intent.getLongExtra("com.android.externaldesktop.extra.DISPLAY_TOKEN", 0) != lease.incarnation ||
             shellWindow.displayContent !== dc || shellWindow.parentWindow != null ||
@@ -957,7 +976,8 @@ internal object ExternalDesktopUiBridge {
                 task.mUserId == user && task.displayContent === dc &&
                 root.isAttached && root.parent === area && root.isActivityTypeHome && root.displayContent === dc &&
                 !it.finishing && it.mUserId == user && it.uid == uid && it.displayContent === dc &&
-                it.mActivityComponent == home && it.info.permission == "android.permission.STATUS_BAR_SERVICE"
+                it.mActivityComponent == claim.component(".ExternalHomeActivity") &&
+                it.info.permission == "android.permission.STATUS_BAR_SERVICE"
             }
         }
         // A replaced Activity must never inherit the old object's restore bit.
@@ -1061,7 +1081,8 @@ internal object ExternalDesktopUiBridge {
             // The black native layer/input consumer remains above this window.
             // Let ONLY the authenticated fixed shell draw behind it; hiding it
             // would deadlock the draw-readiness barrier on every cold/restart.
-            val drawingShell = claim.nativeMode && shellUid != null && activity != null && activity.mActivityComponent == shell &&
+            val drawingShell = claim.nativeMode && shellUid != null && activity != null &&
+                activity.mActivityComponent == claim.component(".ExternalShellActivity") &&
                 activity.mUserId == claim.user && activity.uid == shellUid &&
                 activity.intent.getLongExtra("com.android.externaldesktop.extra.GENERATION", 0) == claim.generation &&
                 activity.intent.getLongExtra("com.android.externaldesktop.extra.DISPLAY_TOKEN", 0) == claim.incarnation
@@ -1323,6 +1344,20 @@ internal object ExternalDesktopUiBridge {
         // resume: continue the ordinary framework transaction that moved it.
     }
 
+    private fun controllerTasks(claim: Claim, includeHome: Boolean): List<Task> {
+        val installation = claim.installation ?: return emptyList()
+        val roles = listOf(".LauncherActivity", ".ExternalShellActivity", ".DesktopPromptActivity") +
+            (if (includeHome) listOf(".ExternalHomeActivity") else emptyList())
+        val components = roles.map(installation::component).toSet()
+        val tasks = mutableListOf<Task>()
+        claim.dc.forAllTasks(java.util.function.Consumer { task ->
+            val top = task.topRunningActivity()
+            if (task.isLeafTask && task.mUserId == claim.user && top != null &&
+                top.uid == installation.uid && top.mActivityComponent in components) tasks.add(task)
+        })
+        return tasks
+    }
+
     @JvmStatic fun onRemoved(dc: DisplayContent) {
         val claim = claims[dc.displayId]?.takeIf { it.dc === dc }
         // InputDispatcher may already hold an event stamped with this numeric
@@ -1352,11 +1387,8 @@ internal object ExternalDesktopUiBridge {
             // when its physical display disappears. Resolve exact native leaf
             // objects, not recycled task IDs, and attempt each removal even if
             // a sibling has already failed.
-            val transient = mutableListOf<Task>()
-            failures.attempt { dc.forAllTasks(java.util.function.Consumer { task ->
-                if (task.isLeafTask && task.mUserId == claim.user &&
-                    task.topRunningActivity()?.mActivityComponent in setOf(launcher, shell, clientPrompt)) transient.add(task)
-            }) }
+            var transient = emptyList<Task>()
+            failures.attempt { transient = controllerTasks(claim, includeHome = false) }
             transient.forEach { task -> failures.attempt {
                 task.removeImmediately("external-desktop-external-launcher-detach")
             } }

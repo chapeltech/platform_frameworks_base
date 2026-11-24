@@ -23,11 +23,11 @@ internal class ExternalDesktopClientSupervisor(
 ) {
     companion object {
         private const val TAG = "ExternalDesktopSupervisor"
-        private const val ACTION = "com.android.externaldesktop.action.SUPERVISE"
-        private const val PERMISSION = "android.permission.STATUS_BAR_SERVICE"
-        private val COMPONENT = ComponentName(ExternalDesktopController.PACKAGE, "${ExternalDesktopController.PACKAGE}.DesktopService")
+        private const val ACTION = ControllerApproval.SUPERVISE
+        private const val PERMISSION = ControllerApproval.SERVICE_PERMISSION
     }
-    private data class Target(val user: Int, val uid: Int, val version: Long, val updated: Long)
+    private data class Target(val user: Int, val uid: Int, val component: ComponentName,
+        val version: Long, val updated: Long)
     private val retry = DesktopSupervisionPolicy()
     private var connection: ServiceConnection? = null
     private var target: Target? = null
@@ -43,15 +43,17 @@ internal class ExternalDesktopClientSupervisor(
         val userContext = context.createContextAsUser(UserHandle.of(user), 0)
         if (!userContext.getSystemService(UserManager::class.java).isUserUnlocked) return null
         val pm = userContext.packageManager
-        val app = pm.getApplicationInfo(ExternalDesktopController.PACKAGE, 0)
+        val approved = ControllerApproval.approved(context, user) ?: return null
+        val component = approved.component(".DesktopService")
+        val app = pm.getApplicationInfo(approved.packageName, 0)
         // Never defeat explicit Android Force stop, suspension, or disabling.
         if (!app.enabled || app.flags and (ApplicationInfo.FLAG_STOPPED or ApplicationInfo.FLAG_SUSPENDED) != 0 ||
             !authorized(app.uid, user)) return null
-        val service = pm.getServiceInfo(COMPONENT, 0)
+        val service = pm.getServiceInfo(component, 0)
         if (!service.enabled || !service.exported || service.permission != PERMISSION ||
             service.applicationInfo.uid != app.uid) return null
-        val pkg = pm.getPackageInfo(ExternalDesktopController.PACKAGE, 0)
-        return Target(user, app.uid, pkg.longVersionCode, pkg.lastUpdateTime)
+        val pkg = pm.getPackageInfo(approved.packageName, 0)
+        return Target(user, app.uid, component, pkg.longVersionCode, pkg.lastUpdateTime)
     }
 
     private fun release(stop: Boolean) {
@@ -62,7 +64,7 @@ internal class ExternalDesktopClientSupervisor(
         if (stop && owner != null) runCatching {
             // A delayed stop must not affect a replacement package/UID.
             if (resolve(owner.user) == owner)
-                context.stopServiceAsUser(Intent(ACTION).setComponent(COMPONENT), UserHandle.of(owner.user))
+                context.stopServiceAsUser(Intent(ACTION).setComponent(owner.component), UserHandle.of(owner.user))
         }
     }
 
@@ -112,7 +114,7 @@ internal class ExternalDesktopClientSupervisor(
         }
         target = desired; connection = attempt; bindingDeadline = now + 15_000
         try {
-            if (!context.bindServiceAsUser(Intent(ACTION).setComponent(COMPONENT), attempt,
+            if (!context.bindServiceAsUser(Intent(ACTION).setComponent(desired.component), attempt,
                     Context.BIND_AUTO_CREATE or Context.BIND_IMPORTANT, UserHandle.of(user)))
                 failed(attempt, "Client binding declined")
         } catch (_: Exception) { failed(attempt, "Client binding unavailable") }

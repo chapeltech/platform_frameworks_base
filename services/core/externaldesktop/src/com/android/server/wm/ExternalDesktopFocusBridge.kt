@@ -7,7 +7,7 @@ import android.os.Binder
 import android.os.IBinder
 import android.os.SystemClock
 import android.os.UserHandle
-import android.provider.Settings
+import com.android.wm.shell.externaldesktop.ControllerApproval
 import android.util.Log
 import android.view.Display
 
@@ -22,7 +22,8 @@ internal object ExternalDesktopFocusBridge {
     private const val MAX_TASKS = 128
     private const val MAX_LEASE_MILLIS = 5000L
     private class Owner(val generation: Long, val user: Int, val display: Int,
-        var expires: Long, val binder: IBinder, var tasks: Set<IBinder>) {
+        var expires: Long, val binder: IBinder, var tasks: Set<IBinder>,
+        val installation: ControllerApproval.Installation) {
         val originalAlwaysOnTop = mutableMapOf<IBinder, Boolean>()
         lateinit var death: IBinder.DeathRecipient
         lateinit var timeout: Runnable
@@ -57,14 +58,13 @@ internal object ExternalDesktopFocusBridge {
             wm.mAtmService.lockTaskController.lockTaskModeState == ActivityManager.LOCK_TASK_MODE_NONE &&
             info.state == Display.STATE_ON && info.flags and Display.FLAG_TRUSTED != 0 &&
             info.flags and Display.FLAG_PRIVATE == 0 && info.flags and Display.FLAG_SECURE != 0 &&
-            Settings.Secure.getIntForUser(wm.mContext.contentResolver,
-                "external_desktop_enabled", 0, user) == 1 &&
             (info.type == Display.TYPE_EXTERNAL || info.type == Display.TYPE_VIRTUAL)
     }
 
     private fun live(wm: WindowManagerService, display: Int): Owner? = owners[display]?.takeIf {
         it.binder.isBinderAlive && SystemClock.elapsedRealtime() < it.expires &&
-            displayEligible(wm, it.display, it.user)
+            displayEligible(wm, it.display, it.user) &&
+            ControllerApproval.stillSelected(wm.mContext, it.user, it.installation)
     }
 
     private fun managed(task: Task, lease: Owner, visible: Boolean = true): Boolean {
@@ -107,24 +107,26 @@ internal object ExternalDesktopFocusBridge {
         if (Binder.getCallingUid() != context.packageManager.getPackageUidAsUser("com.android.systemui", UserHandle.USER_SYSTEM)) {
             throw SecurityException("Focus registration is SystemUI-only")
         }
-        val enabled = binder == null || Settings.Secure.getIntForUser(context.contentResolver,
-            "external_desktop_enabled", 0, user) == 1
         val callingIdentity = Binder.clearCallingIdentity()
         return try {
             // Android's locked-region priority injector understands javac monitor
             // regions, not Kotlin's. Keep acquisition in the tiny Java wrapper.
-            wm.withExternalDesktopGlobalLock { setLeaseLocked(wm, display, user, generation, expires, tasks, binder, enabled) }
+            val installation = binder?.let { ControllerApproval.approved(context, user) }
+            wm.withExternalDesktopGlobalLock {
+                setLeaseLocked(wm, display, user, generation, expires, tasks, binder, installation)
+            }
         } finally { Binder.restoreCallingIdentity(callingIdentity) }
     }
 
     private fun setLeaseLocked(wm: WindowManagerService, display: Int, user: Int, generation: Long,
-        expires: Long, tasks: Array<IBinder>?, binder: IBinder?, enabled: Boolean): Boolean {
+        expires: Long, tasks: Array<IBinder>?, binder: IBinder?,
+        installation: ControllerApproval.Installation?): Boolean {
         if (binder == null) {
             owners[display]?.let { if (it.generation == generation) clear(wm, it) }
             return true // generation=0 is an availability probe, not a revocation.
         }
         val now = SystemClock.elapsedRealtime()
-        if (!enabled || !binder.isBinderAlive || generation <= 0 || expires <= now ||
+        if (installation == null || !binder.isBinderAlive || generation <= 0 || expires <= now ||
             expires - now > MAX_LEASE_MILLIS ||
             tasks == null || tasks.size > MAX_TASKS || tasks.toSet().size != tasks.size ||
             !displayEligible(wm, display, user)) return false
@@ -135,11 +137,12 @@ internal object ExternalDesktopFocusBridge {
         if (owners.values.any { it.generation != generation || it.user != user || it.binder != binder }) return false
         val owner = owners[display]
         owner?.let {
-            if (it.generation != generation || it.user != user || it.display != display || it.binder != binder) return false
+            if (it.generation != generation || it.user != user || it.display != display ||
+                it.binder != binder || it.installation != installation) return false
         }
         // A stale organizer callback can name a vanished task. Resolve actual Binder
         // objects under the lock; never adopt a recycled integer task ID instead.
-        val proposed = Owner(generation, user, display, expires, binder, tasks.toSet())
+        val proposed = Owner(generation, user, display, expires, binder, tasks.toSet(), installation)
         val accepted = proposed.tasks.filter { token ->
             val task = (token as? WindowContainer.RemoteToken)?.container?.asTask()
             task != null && managed(task, proposed, visible = false)

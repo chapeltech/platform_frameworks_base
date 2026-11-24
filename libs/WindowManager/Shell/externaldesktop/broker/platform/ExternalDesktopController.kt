@@ -2,8 +2,11 @@ package com.android.wm.shell.externaldesktop
 
 import android.app.ActivityManager
 import android.app.KeyguardManager
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.database.ContentObserver
 import android.os.Binder
@@ -24,7 +27,6 @@ import com.android.wm.shell.shared.annotations.ShellMainThread
 import com.android.wm.shell.sysui.KeyguardChangeListener
 import com.android.wm.shell.sysui.ShellController
 import com.android.wm.shell.sysui.UserChangeListener
-import java.security.MessageDigest
 import java.security.SecureRandom
 import javax.inject.Inject
 import com.android.externaldesktop.api.DesktopProtocol
@@ -46,17 +48,13 @@ class ExternalDesktopController @Inject constructor(
     ShellTaskOrganizer.TaskVanishedListener, DisplayController.OnDisplaysChangedListener,
     KeyguardChangeListener, UserChangeListener {
     companion object {
-        val PACKAGE = com.android.wm.shell.externaldesktop.ControllerSigner.controllerPackage
-        const val ENABLED_SETTING = "external_desktop_enabled"
         const val BIND_ACTION = "com.android.externaldesktop.action.BIND"
         private const val TAG = "ExternalDesktopBroker"
         @Volatile var instance: ExternalDesktopController? = null
             private set
     }
 
-    private data class Identity(val uid: Int, val user: Int, val signer: ByteArray)
     private var ready = false
-    private val signer by lazy { ControllerSigner.configured(context) }
     private var shortcutAvailable = false
     private var apiAvailable = false
     private var signedPlacementAvailable = false
@@ -65,10 +63,9 @@ class ExternalDesktopController @Inject constructor(
 
     private val desktop by lazy {
         NativeDesktopController(context, executor, displays,
-            identity = { uid -> identity(uid)?.let {
-                NativeDesktopController.Identity(it.uid, it.user, it.signer) } },
+            identity = { uid -> identity(uid)?.let { NativeDesktopController.Identity(it) } },
             retainedIdentity = { uid, user -> identityForUser(uid, user)?.let {
-                NativeDesktopController.Identity(it.uid, it.user, it.signer) } },
+                NativeDesktopController.Identity(it) } },
             enabled = { user -> enabled(user) },
             locked = { locked() },
             activeUser = { ActivityManager.getCurrentUser() },
@@ -82,9 +79,7 @@ class ExternalDesktopController @Inject constructor(
     private val supervisor by lazy { ExternalDesktopClientSupervisor(context, executor,
         eligible = { user -> ready && apiAvailable && shell.currentUserId == user &&
             enabled(user) && !locked() && desktop.hasEligibleDisplaysForLifecycle() },
-        authorized = { uid, user -> identityForUser(uid, user)?.signer?.let {
-            it.joinToString("") { byte -> "%02x".format(byte.toInt() and 255) }
-                .equals(signer, ignoreCase = true) } == true }) }
+        authorized = { uid, user -> identityForUser(uid, user) != null }) }
 
     private fun reconcileClient() {
         try { desktop.reconcile() } finally { supervisor.reconcile() }
@@ -92,6 +87,25 @@ class ExternalDesktopController @Inject constructor(
 
     private val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
         override fun onChange(selfChange: Boolean) { executor.execute { guarded { reconcileClient() } } }
+    }
+
+    private val removal = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != Intent.ACTION_PACKAGE_REMOVED ||
+                intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)) return
+            val uid = intent.getIntExtra(Intent.EXTRA_UID, -1)
+            val name = intent.data?.schemeSpecificPart ?: return
+            if (uid < 0) return
+            executor.execute { guarded {
+                val user = UserHandle.getUserId(uid)
+                val selected = ControllerApproval.selected(context, user)
+                if (selected?.uid == uid && selected.packageName == name &&
+                    ControllerApproval.approved(context, user) == null) {
+                    Settings.Secure.putStringForUser(context.contentResolver, ControllerApproval.SETTING, null, user)
+                }
+                reconcileClient()
+            } }
+        }
     }
 
     private val watchdog = object : Runnable {
@@ -105,10 +119,7 @@ class ExternalDesktopController @Inject constructor(
     fun initialize() = executor.execute {
         if (instance != null) return@execute
         ready = try {
-            signer?.takeIf { PACKAGE.isNotEmpty() }?.let { pin ->
-                val digest = pin.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
-                BrokerNative.initialize(digest, (SecureRandom().nextLong() and 0x3fffffffffffffffL) + 1)
-            } ?: false
+            BrokerNative.initialize(ByteArray(32), (SecureRandom().nextLong() and 0x3fffffffffffffffL) + 1)
         } catch (error: Exception) {
             Log.e(TAG, "Broker remains disabled: native initialization failed", error); false
         } catch (error: LinkageError) {
@@ -151,59 +162,30 @@ class ExternalDesktopController @Inject constructor(
         displays.addDisplayWindowListener(this)
         shell.addUserChangeListener(this)
         shell.addKeyguardChangeListener(this)
-        context.contentResolver.registerContentObserver(Settings.Secure.getUriFor(ENABLED_SETTING),
+        context.contentResolver.registerContentObserver(Settings.Secure.getUriFor(ControllerApproval.SETTING),
             false, observer, UserHandle.USER_ALL)
+        context.registerReceiverAsUser(removal, UserHandle.ALL,
+            IntentFilter(Intent.ACTION_PACKAGE_REMOVED).apply { addDataScheme("package") },
+            null, null, Context.RECEIVER_NOT_EXPORTED)
         executor.executeDelayed(watchdog, 500)
     }
 
-    private fun identity(uid: Int): Identity? {
+    private fun identity(uid: Int): ControllerApproval.Installation? {
         val user = UserHandle.getUserId(uid)
         return if (user != ActivityManager.getCurrentUser()) null else identityForUser(uid, user)
     }
 
-    /** Resolve an already-authenticated callback owner in its original user.
-     * Unlike ordinary admission this intentionally survives active-user change
-     * so the timeout path can release the old Binder sender without ever
-     * killing a UID whose sole package or signer has changed. */
-    private fun identityForUser(uid: Int, user: Int): Identity? = try {
-        if (UserHandle.getAppId(uid) !in 10000..19999 || UserHandle.getUserId(uid) != user) null
-        else {
-            val pm = context.createContextAsUser(UserHandle.of(user), 0).packageManager
-            val names = pm.getPackagesForUid(uid)
-            if (names == null || names.size != 1 || names[0] != PACKAGE) null
-            else {
-                val info = pm.getPackageInfo(PACKAGE, PackageManager.GET_SIGNING_CERTIFICATES)
-                val signing = info.signingInfo
-                val current = signing?.apkContentsSigners
-                val history = signing?.signingCertificateHistory
-                if (info.applicationInfo?.uid != uid || info.sharedUserId != null || signing == null ||
-                    signing.hasMultipleSigners() || current == null || current.size != 1 ||
-                    history == null || history.size != 1 || history.single() != current.single()) null
-                else Identity(uid, user, MessageDigest.getInstance("SHA-256")
-                    .digest(current.single().toByteArray()))
-            }
-        }
-    } catch (_: PackageManager.NameNotFoundException) { null }
+    private fun identityForUser(uid: Int, user: Int): ControllerApproval.Installation? =
+        ControllerApproval.approved(context, user)?.takeIf { it.uid == uid }
 
     private fun enabled(user: Int = ActivityManager.getCurrentUser()): Boolean =
-        Settings.Secure.getIntForUser(context.contentResolver, ENABLED_SETTING, 0, user) == 1
+        ControllerApproval.approved(context, user) != null
 
     private fun locked(): Boolean = keys.isKeyguardLocked || keys.isDeviceLocked || !power.isInteractive
 
     private fun checkAuthorized(uid: Int) {
-        val who = identity(uid) ?: throw SecurityException("Caller is not the configured controller package")
-        val actual = who.signer.joinToString("") { "%02x".format(it.toInt() and 255) }
-        if (!actual.equals(signer, ignoreCase = true))
-            throw SecurityException("ExternalDesktop signer not allowed")
+        if (identity(uid) == null) throw SecurityException("Caller is not the approved controller installation")
     }
-
-    /** Defense in depth for the known-signer consent alias: the permission pins
-     * the certificate, while this also pins the active user's sole package/UID.
-     */
-    fun isAuthorizedClient(uid: Int): Boolean = try {
-        checkAuthorized(uid)
-        true
-    } catch (_: SecurityException) { false }
 
     val binder: IDesktopBroker.Stub = object : IDesktopBroker.Stub() {
         override fun getApiVersion(): Int {

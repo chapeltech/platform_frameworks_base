@@ -91,6 +91,14 @@ impl<'a> Authority<'a> {
         self.identity.allowed(caller, active_user)
     }
 
+    /// Select a platform-approved identity only while idle, preserving the generation namespace.
+    pub fn select_identity(&mut self, package: &'a str, signer: [u8; 32]) -> bool {
+        if self.lease.is_some() { return false; }
+        let Ok(identity) = IdentityCheck::new(package, signer) else { return false; };
+        self.identity = identity;
+        true
+    }
+
     pub fn topology(&self) -> Option<Topology<'_>> {
         self.lease.map(|_| Topology {
             revision: self.topology_revision,

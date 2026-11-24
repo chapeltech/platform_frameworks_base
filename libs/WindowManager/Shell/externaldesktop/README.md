@@ -11,43 +11,22 @@ script is a dependency of the platform modules.
 | `services/core/externaldesktop` | System-server checks, task/surface and input operations; shared signer predicate; Rust decision/JNI modules under `native/`. The active native dispatcher/compositor hooks are in the separate `frameworks/native` project. |
 | `packages/SystemUI/externaldesktop` | Android service and consent Activity declared in the SystemUI manifest. Recents integration belongs to Launcher3/Quickstep, not to this SDK. |
 
-## Product opt-in
+## User approval
 
-The framework's `config_externalDesktopControllerPackage` and SystemUI's
-`config_externalDesktopControllerCerts` are both empty by default.
-Select the ordinary APK in a static overlay of
-`frameworks/base/core/res/res/values/config_external_desktop.xml`:
+The OS ships with no controller package or signing certificate configured.
+A controller advertises its exported `.DesktopService` via
+`com.android.externaldesktop.action.SUPERVISE`, guarded by
+`android.permission.STATUS_BAR_SERVICE`. The same manifest supplies the
+fixed UI roles under its own package: `.ExternalShellActivity`,
+`.ExternalHomeActivity`, `.LauncherActivity`, and `.DesktopPromptActivity`.
 
-```xml
-<resources>
-    <string name="config_externalDesktopControllerPackage" translatable="false">com.example.controller</string>
-</resources>
-```
-
-Its manifest supplies the contract components relative to its package
-(`.DesktopService`, `.ExternalShellActivity`, `.ExternalHomeActivity`,
-`.LauncherActivity`, and `.DesktopPromptActivity`); its internal code
-and window-management policy are its own.
-For a product which supports the independently signed controller, supply a
-**build-time** product resource overlay at
-`<overlay>/frameworks/base/packages/SystemUI/res/values/config_external_desktop.xml`:
-
-```xml
-<resources>
-    <string-array name="config_externalDesktopControllerCerts" translatable="false">
-        <item>REPLACE_WITH_64_HEX_DIGITS_OF_CERTIFICATE_SHA256</item>
-    </string-array>
-</resources>
-```
-
-Include that overlay directory in `PRODUCT_PACKAGE_OVERLAYS` and
-`PRODUCT_ENFORCE_RRO_EXCLUDED_OVERLAYS`. No key or trusted digest is
-checked in here. The pin is read from PackageManager's parsed **SystemUI
-permission definition**; empty, invalid, or multiple pins authorize nobody.
-The selected controller package/ordinary UID, active user, separate user consent
-and display eligibility checks still apply; a matching signature alone is
-not a desktop lease. The component and Binder names are private 0.1
-integration choices, not a public Android API or an arbitrary provider role.
+Open SystemUI's External desktop chooser on the unlocked phone. A user in
+the active profile can approve one installed controller or revoke it. No
+launch Intent can select or authorize an app. The approval binds the current
+package, UID, first-install time, and current signer obtained from
+PackageManager. A normal update preserves it; removal or signing identity
+change does not. The broker and native leases still check active user,
+eligible display, lock and session state.
 
 Build with the product's ordinary Android build. Focused targets include
 `m ExternalDesktopSdk services.core.unboosted WindowManager-Shell SystemUI` and
@@ -56,4 +35,4 @@ These are not substitutes for testing
 hotplug, lock, controller death and protected phone UI on a running system.
 The goldfish product opts into the emulator shortcut profile; physical
 products use the ordinary Super prefix. The native-stage product option is
-independent of the controller signer and shortcut profile.
+independent of controller approval and the shortcut profile.

@@ -59,7 +59,12 @@ internal class NativeDesktopController(
     private val signedPlacementAvailable: () -> Boolean,
     private val authorized: (Int) -> Unit,
 ) {
-    data class Identity(val uid: Int, val user: Int, val signer: ByteArray)
+    data class Identity(val installation: ControllerApproval.Installation) {
+        val uid = installation.uid
+        val user = UserHandle.getUserId(uid)
+        val signer = installation.digest()
+        fun component(suffix: String) = installation.component(suffix)
+    }
     private data class Monitor(val token: Long, val id: Int, val bounds: Rect,
         val density: Int, val secure: Boolean, val shellGeneration: Long, val identityHint: Long)
     private data class Binding(val token: Long, val taskId: Int, val binder: IBinder, val uid: Int)
@@ -91,7 +96,6 @@ internal class NativeDesktopController(
 
     companion object {
         private const val TAG = "ExternalDesktopNativeBroker"
-        private val PACKAGE = com.android.wm.shell.externaldesktop.ControllerSigner.controllerPackage
         private const val FIXED_UI_PERMISSION = "android.permission.STATUS_BAR_SERVICE"
         private const val NATIVE_TASK_LIMIT = DesktopProtocol.MAX_TASKS * 2
         private const val POLL_MILLIS = 50L
@@ -142,7 +146,7 @@ internal class NativeDesktopController(
      * Android's ordinary document-task matching preserves separate monitors.
      */
     private fun shellLaunchIntent(component: ComponentName, generation: Long, displayToken: Long): Intent {
-        require(component == ComponentName(PACKAGE, "$PACKAGE${DesktopProtocol.SHELL_ACTIVITY}") &&
+        require(component.className == component.packageName + DesktopProtocol.SHELL_ACTIVITY &&
             generation > 0 && displayToken > 0)
         return Intent().setComponent(component).setData(Uri.parse("external-desktop-shell://$generation/$displayToken"))
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NEW_DOCUMENT)
@@ -207,7 +211,7 @@ internal class NativeDesktopController(
                 null
             }
         if (actual == null || actual.uid != live.owner.uid || actual.user != live.owner.user ||
-            !actual.signer.contentEquals(live.owner.signer)) {
+            actual.installation != live.owner.installation) {
             Log.e(TAG, "Refusing to kill a changed callback owner", failure)
             return
         }
@@ -237,7 +241,8 @@ internal class NativeDesktopController(
     fun reconcile() {
         val live = session ?: return
         observeMonitors()
-        val reason = BrokerNative.nativeSession(2, authorityFrame(identity(live.owner.uid)))
+        val reason = BrokerNative.nativeSession(2, authorityFrame(
+            identity(live.owner.uid)?.takeIf { it.installation == live.owner.installation }))
         if (reason != 0L) {
             // Rust reconcile has already cleared the exact authority when it
             // returns a positive revocation reason. A malformed/error frame
@@ -267,7 +272,7 @@ internal class NativeDesktopController(
         val now = SystemClock.elapsedRealtime()
         live.clientPrompt?.let { prompt ->
             val monitor = monitors.singleOrNull { it.token == prompt.display }
-            val component = ComponentName(PACKAGE, "$PACKAGE${DesktopProtocol.PROMPT_ACTIVITY}")
+            val component = live.owner.component(DesktopProtocol.PROMPT_ACTIVITY)
             // The normal task query strips Intent extras. This fixed-role
             // observation needs its generation/request correlation fields.
             val present = monitor != null && nativeTasks(monitor.id, keepIntentExtras = true).any { task ->
@@ -412,6 +417,8 @@ internal class NativeDesktopController(
             // registry, not SystemUI. They survive both APK and broker death.
             val epoch = wm().externalDesktopNativeIdentityEpoch
             check(epoch > 0) { "Native task identity namespace unavailable" }
+            if (!BrokerNative.selectSigner(owner.signer))
+                throw BrokerAdmissionException("Prior native desktop authority has not retired")
             val generation = BrokerNative.nativeSession(1, authorityFrame(owner, version = version))
             if (generation <= 0) throw BrokerAdmissionException("OS rejected native desktop session ($generation)")
             val opened = Session(owner, generation, epoch, callback, SystemClock.elapsedRealtime())
@@ -526,7 +533,8 @@ internal class NativeDesktopController(
 
     private fun selectable(uid: Int, user: Int, packageName: String): Boolean =
         UserHandle.getUserId(uid) == user && UserHandle.getAppId(uid) in 10000..19999 &&
-            packageName !in setOf(PACKAGE, "android", "com.android.systemui", "com.android.permissioncontroller")
+            packageName !in setOf(session?.owner?.installation?.packageName, "android",
+                "com.android.systemui", "com.android.permissioncontroller")
 
     private fun eligible(task: RunningTaskInfo, user: Int): Boolean {
         val app = task.topActivityInfo ?: return false
@@ -1354,7 +1362,7 @@ internal class NativeDesktopController(
                 wm().isExternalDesktopNativeInteractionBlocked(owner.user)) return@enqueue
             val target = monitors.singleOrNull { it.token == displayToken && it.secure &&
                 it.shellGeneration == generation } ?: return@enqueue
-            val component = ComponentName(PACKAGE, "$PACKAGE${DesktopProtocol.PROMPT_ACTIVITY}")
+            val component = owner.component(DesktopProtocol.PROMPT_ACTIVITY)
             val info = context.createContextAsUser(UserHandle.of(owner.user), 0).packageManager.getActivityInfo(component, 0)
             check(info.enabled && info.exported && info.applicationInfo.uid == owner.uid && info.permission == FIXED_UI_PERMISSION)
             clientPrompt = ClientPrompt(requestId, displayToken, SystemClock.elapsedRealtime() + 31000)
@@ -1365,7 +1373,7 @@ internal class NativeDesktopController(
                     setLaunchWindowingMode(WINDOWING_MODE_FULLSCREEN) }.toBundle(), UserHandle.of(owner.user))
         }
         override fun enableExternalUi(gen: Long) = enqueue(gen) {
-            val component = ComponentName(PACKAGE, "$PACKAGE.ExternalHomeActivity")
+            val component = owner.component(".ExternalHomeActivity")
             val info = context.createContextAsUser(UserHandle.of(owner.user), 0).packageManager.getActivityInfo(component, 0)
             check(info.enabled && info.exported && info.applicationInfo.uid == owner.uid && info.permission == FIXED_UI_PERMISSION)
             uiEnabled = true; renewUi()
@@ -1375,7 +1383,7 @@ internal class NativeDesktopController(
         override fun showShell(gen: Long, displayToken: Long) = enqueue(gen) {
             if (!uiEnabled) return@enqueue
             val target = monitors.singleOrNull { it.token == displayToken && it.secure } ?: return@enqueue
-            val component = ComponentName(PACKAGE, "$PACKAGE${DesktopProtocol.SHELL_ACTIVITY}")
+            val component = owner.component(DesktopProtocol.SHELL_ACTIVITY)
             val info = context.createContextAsUser(UserHandle.of(owner.user), 0).packageManager.getActivityInfo(component, 0)
             check(info.enabled && info.exported && info.applicationInfo.uid == owner.uid && info.permission == FIXED_UI_PERMISSION)
             if (target.shellGeneration == generation) return@enqueue
@@ -1488,7 +1496,7 @@ internal class NativeDesktopController(
             }
             val target = monitors.singleOrNull { it.token == catalog.displayToken && it.shellGeneration == generation }
                 ?: return@enqueue
-            val component = ComponentName(PACKAGE, "$PACKAGE.LauncherActivity")
+            val component = owner.component(".LauncherActivity")
             val info = context.createContextAsUser(UserHandle.of(owner.user), 0).packageManager.getActivityInfo(component, 0)
             check(info.enabled && info.exported && info.applicationInfo.uid == owner.uid && info.permission == FIXED_UI_PERMISSION)
             catalog.shown = true

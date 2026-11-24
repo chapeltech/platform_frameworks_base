@@ -31,6 +31,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "external-desktop-broker-core"
+version = "0.1.0"
+
+[[package]]
+name = "external-desktop-broker-jni"
+version = "0.1.0"
+dependencies = [
+ "external-desktop-broker-core",
+ "external-desktop-native-stage",
+ "jni",
+]
+
+[[package]]
+name = "external-desktop-native-stage"
+version = "0.1.0"
+dependencies = [
+ "external-desktop-broker-core",
+]
+
+[[package]]
 name = "jni"
 version = "0.21.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -249,23 +269,3 @@ name = "windows_x86_64_msvc"
 version = "0.42.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9aec5da331524158c6d1a4ac0ab1541149c0b9505fde06423b02f5ef0106b9f0"
-
-[[package]]
-name = "external-desktop-broker-core"
-version = "0.1.0"
-
-[[package]]
-name = "external-desktop-broker-jni"
-version = "0.1.0"
-dependencies = [
- "jni",
- "external-desktop-broker-core",
- "external-desktop-native-stage",
-]
-
-[[package]]
-name = "external-desktop-native-stage"
-version = "0.1.0"
-dependencies = [
- "external-desktop-broker-core",
-]

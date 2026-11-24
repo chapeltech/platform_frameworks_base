@@ -7,6 +7,7 @@ internal object BrokerNative {
     init { System.loadLibrary("external_desktop_broker_jni") }
 
     @JvmStatic external fun initialize(allowedSigner: ByteArray, generationSeed: Long): Boolean
+    @JvmStatic external fun selectSigner(approvedSigner: ByteArray): Boolean
 
     /** 0 wait, 1 observed application, 2 platform constraint, 3 timeout. */
     @JvmStatic external fun completion(finished: Boolean, aborted: Boolean, now: Long,

@@ -396,6 +396,22 @@ mod tests {
     }
 
     #[test]
+    fn approved_signer_changes_only_between_leases_and_never_reuses_generation() {
+        let mut authority = Authority::new(PACKAGE, [0; 32], 42).unwrap();
+        let mut v = frame();
+        v[5] = i64::from(external_desktop_broker_core::API_VERSION);
+        assert_eq!(session(1, &v, &mut authority), Some(42));
+        assert!(!authority.select_identity(PACKAGE, [1; 32]));
+        v[1] = 42;
+        assert_eq!(session(7, &v, &mut authority), Some(1));
+        assert!(authority.select_identity(PACKAGE, [1; 32]));
+        assert_eq!(session(1, &v, &mut authority), Some(-1));
+        v[10..14].fill(i64::from_be_bytes([1; 8]));
+        assert_eq!(session(1, &v, &mut authority), Some(43));
+        assert_eq!(session(7, &v, &mut authority), Some(0));
+    }
+
+    #[test]
     fn malformed_native_auth_scalar_frames_fail_closed_before_slice_arithmetic() {
         let mut authority = Authority::new(PACKAGE, [0; 32], 42).unwrap();
         for length in 0..=SESSION_MAX + 1 {

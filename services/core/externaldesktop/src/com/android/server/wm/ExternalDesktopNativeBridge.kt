@@ -7,6 +7,7 @@ import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import com.android.wm.shell.externaldesktop.ControllerApproval
 import android.graphics.Rect
 import android.graphics.Region
 import android.os.Binder
@@ -40,13 +41,8 @@ import java.util.function.Consumer
 internal object ExternalDesktopNativeBridge {
     // Private IWindowManager completion signal, mapped by SystemUI to STALE.
     private const val FRAME_ROSTER_SUPERSEDED = 1
-    private val PACKAGE = com.android.wm.shell.externaldesktop.ControllerSigner.controllerPackage
     private const val GEN = "com.android.externaldesktop.extra.GENERATION"
     private const val DISPLAY_TOKEN = "com.android.externaldesktop.extra.DISPLAY_TOKEN"
-    private val component = ComponentName(PACKAGE, "$PACKAGE.ExternalShellActivity")
-    private val launcher = ComponentName(PACKAGE, "$PACKAGE.LauncherActivity")
-    private val clientPrompt = ComponentName(PACKAGE, "$PACKAGE.DesktopPromptActivity")
-    private val home = ComponentName(PACKAGE, "$PACKAGE.ExternalHomeActivity")
     private const val OBSERVER_TITLE = "ExternalDesktop pointer observer"
     private const val COMPONENT_PERMISSION = "android.permission.STATUS_BAR_SERVICE"
     private const val MAX_TASKS = 128
@@ -198,10 +194,12 @@ internal object ExternalDesktopNativeBridge {
      * authorize a stale plane or exempt Home after the package disappears.
      * Other PM failures remain visible rather than becoming an exemption.
      */
-    private fun currentOwnerUid(wm: WindowManagerService, user: Int): Int? {
-        return try { wm.mContext.packageManager.getPackageUidAsUser(PACKAGE, user) }
-        catch (_: PackageManager.NameNotFoundException) { null }
-    }
+    private fun currentOwnerUid(wm: WindowManagerService, user: Int): Int? =
+        ControllerApproval.approved(wm.mContext, user)?.uid
+
+    private fun isFixedShell(activity: ActivityRecord?): Boolean = activity != null &&
+        activity.mActivityComponent == ComponentName(activity.packageName,
+            activity.packageName + ".ExternalShellActivity") && activity.info.permission == COMPONENT_PERMISSION
 
     private fun launcherWindow(plane: Plane): WindowState? {
         val lease = plane.lease
@@ -213,8 +211,10 @@ internal object ExternalDesktopNativeBridge {
             // interaction; do not let it suppress a fresh background click
             // after the trusted phone confirmation has been dismissed.
             activity != null && !activity.finishing &&
-                ((activity.mActivityComponent == launcher && activity.intent.getLongExtra("catalog", 0) > 0) ||
-                 (activity.mActivityComponent == clientPrompt && activity.intent.getLongExtra("request", 0) > 0)) &&
+                ((activity.mActivityComponent == lease.component(".LauncherActivity") &&
+                    activity.intent.getLongExtra("catalog", 0) > 0) ||
+                 (activity.mActivityComponent == lease.component(".DesktopPromptActivity") &&
+                    activity.intent.getLongExtra("request", 0) > 0)) &&
                 activity.info.permission == COMPONENT_PERMISSION &&
                 activity.mUserId == lease.user && activity.uid == uid && window.owningUid == uid &&
                 activity.intent.getLongExtra("generation", 0) == lease.generation &&
@@ -226,7 +226,7 @@ internal object ExternalDesktopNativeBridge {
     private fun homeWindow(plane: Plane): WindowState? =
         plane.lease.dc.getWindow(java.util.function.Predicate { window ->
             val activity = window.mActivityRecord
-            activity != null && activity.mActivityComponent == home &&
+            activity != null && activity.mActivityComponent == plane.lease.component(".ExternalHomeActivity") &&
                 activity.info.permission == COMPONENT_PERMISSION &&
                 activity.mUserId == plane.lease.user && activity.uid == plane.window.owningUid &&
                 window.owningUid == plane.window.owningUid && window.isDrawn &&
@@ -254,13 +254,13 @@ internal object ExternalDesktopNativeBridge {
         val uid = currentOwnerUid(wm, lease.user) ?: return false
         val homeActivity = background.topRunningActivity() ?: return false
         if (!homeActivity.isAttached || homeActivity.finishing ||
-            homeActivity.mActivityComponent != home || homeActivity.uid != uid ||
+            homeActivity.mActivityComponent != lease.component(".ExternalHomeActivity") || homeActivity.uid != uid ||
             homeActivity.mUserId != lease.user || homeActivity.displayContent !== dc ||
             homeActivity.info.permission != COMPONENT_PERMISSION) return false
         if (app(task, lease.user)) return true
         val shellActivity = task.topRunningActivity() ?: return false
         return shellActivity.isAttached && !shellActivity.finishing &&
-            shellActivity.mActivityComponent == component && shellActivity.uid == uid &&
+            shellActivity.mActivityComponent == lease.component(".ExternalShellActivity") && shellActivity.uid == uid &&
             shellActivity.mUserId == lease.user && shellActivity.displayContent === dc &&
             shellActivity.info.permission == COMPONENT_PERMISSION &&
             shellActivity.intent.getLongExtra(GEN, 0) == lease.generation &&
@@ -630,7 +630,7 @@ internal object ExternalDesktopNativeBridge {
     @JvmStatic fun skipAppForDesktopFocus(dc: DisplayContent, window: WindowState): Boolean {
         val plane = planes[dc.displayId] ?: return false
         if (!plane.desktopFocus || ExternalDesktopUiBridge.nativeLease(dc.mWmService, dc) != plane.lease ||
-            dc.mFocusedApp?.mActivityComponent != home) return false
+            dc.mFocusedApp?.mActivityComponent != plane.lease.component(".ExternalHomeActivity")) return false
         val task = window.mActivityRecord?.task ?: return false
         return app(task, plane.lease.user)
     }
@@ -754,7 +754,7 @@ internal object ExternalDesktopNativeBridge {
         dc.forAllWindows(Consumer { window ->
             val activity = window.mActivityRecord ?: return@Consumer
             val attrs = window.mAttrs
-            if (activity.mActivityComponent == component && activity.mUserId == lease.user &&
+            if (activity.mActivityComponent == lease.component(".ExternalShellActivity") && activity.mUserId == lease.user &&
                 activity.info.permission == COMPONENT_PERMISSION &&
                 activity.uid == uid && window.owningUid == uid &&
                 attrs.type == WindowManager.LayoutParams.TYPE_BASE_APPLICATION &&
@@ -799,7 +799,7 @@ internal object ExternalDesktopNativeBridge {
             currentOwnerUid(wm, lease.user) != uid || window.displayContent !== dc ||
             observer.displayContent !== dc || window.mActivityRecord !== shellActivity ||
             observer.mActivityRecord !== shellActivity || shellActivity.uid != uid ||
-            shellActivity.mUserId != lease.user || shellActivity.mActivityComponent != component ||
+            shellActivity.mUserId != lease.user || shellActivity.mActivityComponent != lease.component(".ExternalShellActivity") ||
             shellActivity.info.permission != COMPONENT_PERMISSION ||
             shellActivity.intent.getLongExtra(GEN, 0) != lease.generation ||
             shellActivity.intent.getLongExtra(DISPLAY_TOKEN, 0) != lease.incarnation ||
@@ -833,7 +833,8 @@ internal object ExternalDesktopNativeBridge {
         }
         val plane = planes[dc.displayId] ?: return false
         return plane.window.mActivityRecord === activity && plane.lease.dc === dc &&
-            activity.mActivityComponent == component && activity.info.permission == COMPONENT_PERMISSION &&
+            activity.mActivityComponent == plane.lease.component(".ExternalShellActivity") &&
+            activity.info.permission == COMPONENT_PERMISSION &&
             activity.uid == plane.window.owningUid && activity.mUserId == plane.lease.user &&
             ExternalDesktopUiBridge.nativeLease(dc.mWmService, dc) == plane.lease &&
             activity.intent.getLongExtra(GEN, 0) == plane.lease.generation &&
@@ -845,7 +846,7 @@ internal object ExternalDesktopNativeBridge {
         return dc.displayId > Display.DEFAULT_DISPLAY &&
             retired.display.get() === dc && dc.mWmService.mRoot.getDisplayContent(dc.displayId) === dc &&
             ExternalDesktopUiBridge.nativeMode(dc) && activity.displayContent === dc &&
-            activity.mActivityComponent == component && activity.info.permission == COMPONENT_PERMISSION &&
+            isFixedShell(activity) &&
             activity.uid == retired.uid && activity.mUserId == retired.user &&
             activity.intent.getLongExtra(GEN, 0) == retired.generation &&
             activity.intent.getLongExtra(DISPLAY_TOKEN, 0) == retired.incarnation
@@ -911,7 +912,8 @@ internal object ExternalDesktopNativeBridge {
         return UserHandle.getUserId(activity.uid) == user &&
             UserHandle.getAppId(activity.uid) in 10000..19999 &&
             (expectedUid == null || activity.uid == expectedUid) &&
-            activity.packageName !in setOf(PACKAGE, "android", "com.android.systemui",
+            activity.packageName !in setOf(ControllerApproval.selected(task.mWmService.mContext, user)?.packageName,
+                "android", "com.android.systemui",
                 "com.android.permissioncontroller") &&
             !permissionController(task.mWmService, activity.packageName, user)
     }
@@ -1458,7 +1460,7 @@ internal object ExternalDesktopNativeBridge {
                         window.baseType !in WindowManager.LayoutParams.FIRST_APPLICATION_WINDOW..
                             WindowManager.LayoutParams.LAST_APPLICATION_WINDOW ||
                         window.baseType == WindowManager.LayoutParams.TYPE_APPLICATION_STARTING ||
-                        activity.packageName in setOf(PACKAGE, "android", "com.android.systemui",
+                        activity.packageName in setOf(display.lease.installation.packageName, "android", "com.android.systemui",
                             "com.android.permissioncontroller") ||
                         permissionController(wm, activity.packageName, frame.user) ||
                         window.mInputWindowHandle.isTrustedOverlay) return@ToBooleanFunction true
@@ -1898,6 +1900,8 @@ internal object ExternalDesktopNativeBridge {
             protectedPhoneFocus(wm)) return
         val closing = dc.mFocusedApp ?: return
         val task = closing.task
+        val launcher = lease.component(".LauncherActivity")
+        val clientPrompt = lease.component(".DesktopPromptActivity")
         if (!closing.finishing || closing.mActivityComponent !in setOf(launcher, clientPrompt) ||
             closing.mUserId != lease.user || closing.uid != plane.window.owningUid ||
             closing.info.permission != COMPONENT_PERMISSION ||
@@ -1930,7 +1934,7 @@ internal object ExternalDesktopNativeBridge {
                 task.mCreatedByOrganizer || task.mUserId != user || task.displayId != Display.DEFAULT_DISPLAY ||
                 task.isForceHidden || activity.uid != expectedUid || UserHandle.getUserId(expectedUid) != user ||
                 UserHandle.getAppId(expectedUid) !in 10000..19999 ||
-                activity.packageName in setOf(PACKAGE, "android", "com.android.systemui",
+                activity.packageName in setOf(lease.installation.packageName, "android", "com.android.systemui",
                     "com.android.permissioncontroller") || !task.isResizeable ||
                 !task.canBeLaunchedOnDisplay(lease.dc.displayId)) return@withExternalDesktopGlobalLock false
             val info = lease.dc.displayInfo
@@ -2128,7 +2132,7 @@ internal object ExternalDesktopNativeBridge {
             restoreOwnedAppInput(handle)
             val dc = window.displayContent ?: return
             if (!ExternalDesktopUiBridge.nativeMode(dc)) return
-            if (window.mActivityRecord?.mActivityComponent != component) {
+            if (!isFixedShell(window.mActivityRecord)) {
                 finalCandidate = clipNativeAppInput(wm, window, handle)
                 return
             }
@@ -2243,7 +2247,8 @@ internal object ExternalDesktopNativeBridge {
         val focused = wm.mRoot.topFocusedDisplayContent
         for (plane in planes.values) {
             val blocked = interactionBlockedLocked(wm, plane.lease.user) || protectedPhoneFocus(wm)
-            if (plane.desktopFocus && plane.lease.dc.mFocusedApp?.mActivityComponent != home)
+            if (plane.desktopFocus && plane.lease.dc.mFocusedApp?.mActivityComponent !=
+                plane.lease.component(".ExternalHomeActivity"))
                 plane.desktopFocus = false
             // A launcher on the SAME display must release a latched Meta
             // full-plane capture even when its picker disabled shortcut input

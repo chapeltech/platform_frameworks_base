@@ -1,6 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <!-- No controller is trusted by default. The OS product may supply one
-         SHA-256 certificate digest in its trusted build-time SystemUI overlay. -->
-    <string-array name="config_externalDesktopControllerCerts" translatable="false" />
-</resources>
