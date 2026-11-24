@@ -19,17 +19,16 @@ class ExternalDesktopControllerSignerTests {
     private val name = "com.example.controller"
     private val uid = 10123
     private val pm = mock(PackageManager::class.java)
-    private val signing = mock(SigningInfo::class.java)
+    private fun signing(byte: Byte) = SigningInfo(3, listOf(Signature(byteArrayOf(byte))), null, null)
     private val info = PackageInfo().apply {
         applicationInfo = ApplicationInfo().apply { uid = this@ExternalDesktopControllerSignerTests.uid }
         firstInstallTime = 100L
-        signingInfo = signing
+        signingInfo = signing(1)
     }
 
     init {
         `when`(pm.getPackageInfo(name, PackageManager.GET_SIGNING_CERTIFICATES)).thenReturn(info)
         `when`(pm.getPackagesForUid(uid)).thenReturn(arrayOf(name))
-        `when`(signing.apkContentsSigners).thenReturn(arrayOf(Signature(byteArrayOf(1))))
     }
 
     @Test fun normalUpdateKeepsTheInstallationIdentity() {
@@ -42,9 +41,9 @@ class ExternalDesktopControllerSignerTests {
 
     @Test fun differentSignerOrNewInstallationNeverMatches() {
         val approved = checkNotNull(ControllerApproval.inspect(pm, name, 0))
-        `when`(signing.apkContentsSigners).thenReturn(arrayOf(Signature(byteArrayOf(2))))
+        info.signingInfo = signing(2)
         assertNotEquals(approved, ControllerApproval.inspect(pm, name, 0))
-        `when`(signing.apkContentsSigners).thenReturn(arrayOf(Signature(byteArrayOf(1))))
+        info.signingInfo = signing(1)
         info.firstInstallTime++
         assertNotEquals(approved, ControllerApproval.inspect(pm, name, 0))
         `when`(pm.getPackageInfo(name, PackageManager.GET_SIGNING_CERTIFICATES))
