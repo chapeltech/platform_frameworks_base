@@ -60,6 +60,7 @@ import android.view.InputEvent;
 import android.view.InsetsState;
 import android.view.MagnificationSpec;
 import android.view.MotionEvent;
+import android.view.PointerIcon;
 import android.view.InputChannel;
 import android.view.InputDevice;
 import android.view.IInputFilter;
