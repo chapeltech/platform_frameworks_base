@@ -4280,6 +4280,11 @@ public class InputManagerService extends IInputManager.Stub
         }
 
         @Override
+        public boolean hasExperimentalExternalDesktopStage() {
+            return mNative.hasExperimentalExternalDesktopStage();
+        }
+
+        @Override
         public ExternalDesktopStageTicket reserveExternalDesktopNativeStageSubmission(Object frame,
                 int uid, int user, long generation, long now, byte[] signer,
                 long[] topology, long[] expires) {

@@ -55,6 +55,7 @@ interface NativeInputManagerService {
     boolean lendExternalDesktopStageAuthority(int expectedClientUid, int userId,
             long generation, long observedAt, byte[] signer,
             long[] topologySnapshot, long[] expiresByDisplay);
+    boolean hasExperimentalExternalDesktopStage();
     long[] reserveExternalDesktopStageSubmission(Object owner, Object frame, int uid, int user,
             long generation, long now, byte[] signer, long[] topology, long[] expires);
     boolean observeExternalDesktopStageRoster(Object owner, Object expectedFrame, Object frame,
@@ -445,6 +446,9 @@ interface NativeInputManagerService {
         public native boolean lendExternalDesktopStageAuthority(int expectedClientUid, int userId,
                 long generation, long observedAt, byte[] signer,
                 long[] topologySnapshot, long[] expiresByDisplay);
+
+        @Override
+        public native boolean hasExperimentalExternalDesktopStage();
 
         @Override
         public native long[] reserveExternalDesktopStageSubmission(Object owner, Object frame,

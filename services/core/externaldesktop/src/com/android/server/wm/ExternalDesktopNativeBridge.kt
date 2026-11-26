@@ -119,7 +119,7 @@ internal object ExternalDesktopNativeBridge {
     }
     private class LayerFrame(val user: Int, val generation: Long, val owner: IBinder,
         val current: LongArray, val desired: LongArray,
-        val expectedClientUid: Int, val observedDisplays: List<DisplayRow>) {
+        val expectedClientUid: Int, val observedDisplays: List<DisplayRow>, val experimentalStage: Boolean) {
         // Reserve this exact frame identity first, but capture physical WMS
         // objects only AFTER reparent/windowing/configuration/focus mutations.
         // Those paths may replace Task surfaces or top activities synchronously.
@@ -131,11 +131,11 @@ internal object ExternalDesktopNativeBridge {
         var stageTicket: com.android.server.input.InputManagerInternal.ExternalDesktopStageTicket? = null
             private set
         fun bindStageTicket(value: com.android.server.input.InputManagerInternal.ExternalDesktopStageTicket) {
-            check(stageTicket == null)
+            check(experimentalStage && stageTicket == null)
             stageTicket = value
         }
         fun bindDisplays(value: List<LayerDisplay>) {
-            check(stageTicket != null && boundDisplays == null && !ready)
+            check(experimentalStage == (stageTicket != null) && boundDisplays == null && !ready)
             check(value.size == observedDisplays.size && value.size in 1..9 &&
                 value.indices.all { index -> value[index].lease == observedDisplays[index].lease &&
                     value[index].lease.dc === observedDisplays[index].dc })
@@ -145,7 +145,7 @@ internal object ExternalDesktopNativeBridge {
     private class LayerRoster(val windows: Map<LayerDisplay, List<LayerWindow>>,
         val packet: com.android.server.input.InputManagerInternal.ExternalDesktopStageRoster)
     private class LayerSubmission(val frame: LayerFrame, val display: LayerDisplay,
-        val serial: Long, val ticket: com.android.server.input.InputManagerInternal.ExternalDesktopStageTicket,
+        val serial: Long, val ticket: com.android.server.input.InputManagerInternal.ExternalDesktopStageTicket?,
         val roster: LayerRoster)
     private val planes = linkedMapOf<Int, Plane>()
     /** InputMonitor repopulates this wrapper under WM's global lock. Remember
@@ -1266,15 +1266,21 @@ internal object ExternalDesktopNativeBridge {
             retainedDesktopFrameFocus(display)?.let { display to it }
         }
 
-        // Reserve exact frame identity BEFORE any logical/surface mutation.
+        // Normal placement uses the exact WMS roster and real SF/input
+        // callbacks. Only the experimental build also needs a native ticket.
+        // An experimental refusal is never downgraded to normal placement.
+        val inputManager = com.android.server.LocalServices.getService(
+            com.android.server.input.InputManagerInternal::class.java) ?: return false
         val layers = LayerFrame(user, generation, owner, current.copyOf(), desired.copyOf(),
-            expectedClientUid, displays)
-        val ticket = withNativeStageAuthorityLocked(wm, user, expectedClientUid, generation,
-            owner, displays, current) { input, now, signer, topology, expires ->
-            input.reserveExternalDesktopNativeStageSubmission(layers, expectedClientUid, user,
-                generation, now, signer, topology, expires)
-        } ?: return false
-        layers.bindStageTicket(ticket)
+            expectedClientUid, displays, inputManager.hasExperimentalExternalDesktopStage())
+        if (layers.experimentalStage) {
+            val ticket = withNativeStageAuthorityLocked(wm, user, expectedClientUid, generation,
+                owner, displays, current) { input, now, signer, topology, expires ->
+                input.reserveExternalDesktopNativeStageSubmission(layers, expectedClientUid, user,
+                    generation, now, signer, topology, expires)
+            } ?: return false
+            layers.bindStageTicket(ticket)
+        }
         wm.mAtmService.deferWindowLayout()
         try {
             for (placement in placements.sortedBy { it.z }) {
@@ -1424,7 +1430,7 @@ internal object ExternalDesktopNativeBridge {
     }
 
     private fun frameLayerWindows(frame: LayerFrame): Map<LayerDisplay, List<LayerWindow>>? {
-        if (layerFrame !== frame || frame.stageTicket == null || frame.displays.size !in 1..9) return null
+        if (layerFrame !== frame || frame.displays.size !in 1..9) return null
         val wm = frame.displays.first().lease.dc.mWmService
         check(Thread.holdsLock(wm.mGlobalLock))
         val result = linkedMapOf<LayerDisplay, List<LayerWindow>>()
@@ -1640,16 +1646,16 @@ internal object ExternalDesktopNativeBridge {
             if (layerFrame !== frame || display.serial != serial || !display.submitted ||
                 display.submission !== submission || frame.stageTicket !== submission.ticket ||
                 frame.roster !== submission.roster) return@withExternalDesktopGlobalLock
-            if (!layerScopeValid(frame, display) || !copiedLayerWindows(display)) {
+            if (!rosterCurrent(frame, submission.roster) || !copiedLayerWindows(display)) {
                 invalidateLayers(display)
                 return@withExternalDesktopGlobalLock
             }
-            val accepted = withRosterAuthorityLocked(frame, submission.roster) { service, now, signer, topology, expires ->
-                service.noteExternalDesktopNativeStageRoster(submission.ticket, frame, submission.roster.packet,
-                    display.lease.incarnation, serial, input, frame.expectedClientUid,
-                    frame.user, frame.generation, now, signer, topology, expires)
-            } == true
-            if (!accepted) {
+            val ticket = submission.ticket
+            if (ticket != null && withRosterAuthorityLocked(frame, submission.roster) { service, now, signer, topology, expires ->
+                service.noteExternalDesktopNativeStageRoster(ticket, frame, submission.roster.packet,
+                    display.lease.incarnation, serial, input, frame.expectedClientUid, frame.user,
+                    frame.generation, now, signer, topology, expires)
+            } != true) {
                 traceLayerWait(frame, display, if (input) "input-receipt-rejected" else "commit-receipt-rejected")
                 invalidateLayers(display); return@withExternalDesktopGlobalLock }
             // This ACK records ONLY this real listener. It is NOT a full
@@ -1693,12 +1699,11 @@ internal object ExternalDesktopNativeBridge {
             traceLayerWait(frame, display, "roster-capture"); invalidateLayers(display); return }
         display.serial = Math.addExact(display.serial, 1L)
         val serial = display.serial
-        val ticket = frame.stageTicket ?: run { invalidateLayers(display); return }
-        val accepted = withRosterAuthorityLocked(frame, roster) { service, now, signer, topology, expires ->
+        val ticket = frame.stageTicket
+        if (ticket != null && withRosterAuthorityLocked(frame, roster) { service, now, signer, topology, expires ->
             service.beginExternalDesktopNativeStageRoster(ticket, frame, roster.packet, display.lease.incarnation,
                 serial, frame.expectedClientUid, frame.user, frame.generation, now, signer, topology, expires)
-        } == true
-        if (!accepted) {
+        } != true) {
             traceLayerWait(frame, display, "native-roster-begin"); invalidateLayers(display); return }
         val submission = LayerSubmission(frame, display, serial, ticket, roster)
         display.submission = submission

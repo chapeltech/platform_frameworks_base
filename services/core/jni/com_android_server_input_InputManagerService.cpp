@@ -2685,6 +2685,14 @@ static bool withExternalDesktopStageView(JNIEnv* env, jobject self, jint uid, ji
 }
 #endif
 
+static jboolean nativeHasExperimentalExternalDesktopStage(JNIEnv*, jobject) {
+#if defined(EXTERNAL_DESKTOP_EXPERIMENTAL_NATIVE_STAGE)
+    return JNI_TRUE;
+#else
+    return JNI_FALSE;
+#endif
+}
+
 static jlongArray nativeReserveExternalDesktopStageSubmission(JNIEnv* env, jobject self,
         jobject owner, jobject frame, jint uid, jint user, jlong generation, jlong now,
         jbyteArray signer, jlongArray topology, jlongArray expires) {
@@ -4735,6 +4743,7 @@ static const JNINativeMethod gInputManagerMethods[] = {
          (void*)nativeSetDisplayTopology},
         {"lendExternalDesktopStageAuthority", "(IIJJ[B[J[J)Z", (void*)nativeLendExternalDesktopStageAuthority},
         {"collectExternalDesktopRetiredClaims", "()Z", (void*)nativeCollectExternalDesktopRetiredClaims},
+        {"hasExperimentalExternalDesktopStage", "()Z", (void*)nativeHasExperimentalExternalDesktopStage},
         {"reserveExternalDesktopStageSubmission", "(Ljava/lang/Object;Ljava/lang/Object;IIJJ[B[J[J)[J", (void*)nativeReserveExternalDesktopStageSubmission},
         {"observeExternalDesktopStageRoster", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Lcom/android/server/input/InputManagerInternal$ExternalDesktopStageRoster;JJJJJIIJ[B[J[JI)Z", (void*)nativeObserveExternalDesktopStageRoster},
         {"observeExternalDesktopStageRoots", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Lcom/android/server/input/InputManagerInternal$ExternalDesktopStageRoster;[Lcom/android/server/input/InputManagerInternal$ExternalDesktopStageRoot;JJJIIJ[B[J[J)Z", (void*)nativeObserveExternalDesktopStageRoots},

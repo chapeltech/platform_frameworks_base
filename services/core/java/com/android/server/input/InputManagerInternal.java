@@ -282,6 +282,7 @@ public abstract class InputManagerInternal {
 
     /** All nonterminal operations require a fresh complete WMS witness under
      * WM's global lock; JNI/dispatcher then borrow the same existing UI lease. */
+    public boolean hasExperimentalExternalDesktopStage() { return false; }
     public abstract ExternalDesktopStageTicket reserveExternalDesktopNativeStageSubmission(Object frame,
             int uid, int user, long generation, long now, byte[] signer,
             long[] topology, long[] expires);
